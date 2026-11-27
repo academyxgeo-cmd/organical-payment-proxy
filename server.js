@@ -1,0 +1,1113 @@
+import express from "express";
+import crypto from "crypto";
+import path from "path";
+import { fileURLToPath } from "url";
+import {
+  renderCheckoutPage,
+  renderPaymentSuccess,
+  renderPaymentFailed,
+  renderErrorPage,
+} from "./pages.js";
+
+const APP_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+// Render sets RENDER=true and needs 0.0.0.0. On our own server the app sits
+// behind nginx, so it listens only on localhost.
+const IS_RENDER = Boolean(process.env.RENDER);
+const HOST = process.env.HOST || (IS_RENDER ? "0.0.0.0" : "127.0.0.1");
+
+// Which proxies may set X-Forwarded-For. "loopback" = only nginx on the same box,
+// so req.ip is the real client and a client-sent X-Forwarded-For is ignored.
+app.set("trust proxy", process.env.TRUST_PROXY || (IS_RENDER ? true : "loopback"));
+
+app.use(express.json());
+// Font and logo for the customer pages (copied from the storefront theme).
+app.use(
+  "/assets",
+  express.static(path.join(APP_DIR, "public"), { maxAge: "30d", fallthrough: false })
+);
+app.use(express.urlencoded({ extended: true }));
+
+// Store this bridge serves. Change via env to reuse the app for another shop.
+const STORE_NAME = process.env.STORE_NAME || "Organical";
+const STORE_DOMAIN = (process.env.STORE_DOMAIN || "organical.ge").toLowerCase();
+const STORE_URL = `https://${STORE_DOMAIN}`;
+// Look of the customer pages (see pages.js). STORE_LOGO_URL="" shows the name as text.
+const STORE_PAGE = {
+  name: STORE_NAME,
+  domain: STORE_DOMAIN,
+  url: STORE_URL,
+  logoUrl: process.env.STORE_LOGO_URL ?? "/assets/organical-logo.png",
+  phone: process.env.STORE_PHONE ?? "+995 596 023 023",
+};
+// event_id prefix the storefront theme uses for Meta Purchase events.
+const META_EVENT_ID_PREFIX =
+  process.env.META_EVENT_ID_PREFIX || `${STORE_DOMAIN.split(".")[0]}_purchase_`;
+
+// Allow the store's product pages to send server-side Meta Purchase events.
+const STORE_ALLOWED_ORIGINS = new Set([STORE_URL, `https://www.${STORE_DOMAIN}`]);
+
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+
+  if (origin && STORE_ALLOWED_ORIGINS.has(origin)) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+    res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  }
+
+  if (req.method === "OPTIONS") {
+    if (origin && !STORE_ALLOWED_ORIGINS.has(origin)) {
+      return res.sendStatus(403);
+    }
+    return res.sendStatus(204);
+  }
+
+  next();
+});
+
+// /test-* endpoints create real BOG orders and expose config, so they are
+// hidden (404) unless TEST_ENDPOINTS_TOKEN is set AND the request carries it
+// as ?token=... or an X-Test-Token header.
+function hasValidTestToken(req) {
+  const expected = process.env.TEST_ENDPOINTS_TOKEN || "";
+  if (expected.length < 16) return false;
+
+  const given = String(req.query.token || req.headers["x-test-token"] || "");
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+app.use((req, res, next) => {
+  if (req.path.startsWith("/test-") && !hasValidTestToken(req)) {
+    return res.sendStatus(404);
+  }
+  next();
+});
+
+const BOG_AUTH_URL =
+  "https://oauth2.bog.ge/auth/realms/bog/protocol/openid-connect/token";
+
+const BOG_CREATE_ORDER_URL =
+  "https://api.bog.ge/payments/v1/ecommerce/orders";
+
+const BOG_RECEIPT_URL = "https://api.bog.ge/payments/v1/receipt";
+
+function requiredEnv(name) {
+  if (!process.env[name]) {
+    throw new Error(`Missing environment variable: ${name}`);
+  }
+
+  return process.env[name];
+}
+
+function escapeHtml(value = "") {
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#039;");
+}
+
+function normalizeGeorgianPhone(phone = "") {
+  const cleaned = String(phone).replace(/[^\d+]/g, "");
+
+  if (cleaned.startsWith("+")) return cleaned;
+  if (cleaned.startsWith("995")) return `+${cleaned}`;
+  if (cleaned.startsWith("5") && cleaned.length === 9) return `+995${cleaned}`;
+
+  return cleaned;
+}
+
+
+// -----------------------------
+// META CONVERSIONS API
+// -----------------------------
+
+function sha256(value = "") {
+  const normalized = String(value).trim();
+
+  if (!normalized) return null;
+
+  return crypto
+    .createHash("sha256")
+    .update(normalized)
+    .digest("hex");
+}
+
+function normalizeMetaEmail(email = "") {
+  return String(email).trim().toLowerCase();
+}
+
+function normalizeMetaPhone(phone = "") {
+  return normalizeGeorgianPhone(phone).replace(/\D/g, "");
+}
+
+async function sendMetaPurchase({
+  shopifyOrderId = "",
+  eventId = "",
+  value,
+  currency = "GEL",
+  email = "",
+  phone = "",
+  paymentMethod = "bog",
+  contentName = "",
+  contentIds = [],
+  contents = [],
+  eventSourceUrl = STORE_URL,
+  fbp = "",
+  fbc = "",
+  clientIpAddress = "",
+  clientUserAgent = "",
+  testMode = false,
+}) {
+  const pixelId = requiredEnv("META_PIXEL_ID");
+  const accessToken = requiredEnv("META_ACCESS_TOKEN");
+  const graphVersion = process.env.META_GRAPH_VERSION || "v26.0";
+
+  const normalizedEmail = normalizeMetaEmail(email);
+  const normalizedPhone = normalizeMetaPhone(phone);
+
+  const userData = {};
+
+  if (normalizedEmail) {
+    userData.em = [sha256(normalizedEmail)];
+  }
+
+  if (normalizedPhone) {
+    userData.ph = [sha256(normalizedPhone)];
+  }
+
+  if (fbp) userData.fbp = String(fbp).slice(0, 255);
+  if (fbc) userData.fbc = String(fbc).slice(0, 255);
+  if (clientIpAddress) userData.client_ip_address = String(clientIpAddress).slice(0, 100);
+  if (clientUserAgent) userData.client_user_agent = String(clientUserAgent).slice(0, 1000);
+
+  const cleanValue = Number(value);
+  if (!Number.isFinite(cleanValue) || cleanValue <= 0) {
+    throw new Error(`Invalid Meta Purchase value: ${value}`);
+  }
+
+  const finalEventId =
+    eventId ||
+    (shopifyOrderId ? `purchase_${shopifyOrderId}` : `purchase_${crypto.randomUUID()}`);
+
+  const customData = {
+    currency,
+    value: cleanValue,
+    payment_method: paymentMethod,
+  };
+
+  if (shopifyOrderId) {
+    customData.order_id = String(shopifyOrderId);
+  }
+
+  if (contentName) {
+    customData.content_name = String(contentName).slice(0, 500);
+  }
+
+  if (Array.isArray(contentIds) && contentIds.length) {
+    customData.content_ids = contentIds
+      .slice(0, 20)
+      .map((id) => String(id).slice(0, 128));
+    customData.content_type = "product";
+  }
+
+  if (Array.isArray(contents) && contents.length) {
+    customData.contents = contents.slice(0, 20).map((item) => ({
+      id: String(item?.id || "").slice(0, 128),
+      quantity: Math.max(1, Number(item?.quantity || 1)),
+      item_price: Math.max(0, Number(item?.item_price || 0)),
+    }));
+  }
+
+  const payload = {
+    data: [
+      {
+        event_name: "Purchase",
+        event_time: Math.floor(Date.now() / 1000),
+        event_id: finalEventId,
+        action_source: "website",
+        event_source_url: eventSourceUrl,
+        user_data: userData,
+        custom_data: customData,
+      },
+    ],
+  };
+
+  // test_event_code is attached ONLY to events explicitly marked as tests
+  // (/test-meta-purchase, or a product page opened with ?meta_test=1).
+  // Real customer events always go to the live dataset, even if
+  // META_TEST_EVENT_CODE stays configured on the server.
+  if (testMode && process.env.META_TEST_EVENT_CODE) {
+    payload.test_event_code = process.env.META_TEST_EVENT_CODE;
+  }
+
+  const response = await fetch(
+    `https://graph.facebook.com/${graphVersion}/${pixelId}/events?access_token=${encodeURIComponent(accessToken)}`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    }
+  );
+
+  const responseText = await response.text();
+
+  if (!response.ok) {
+    throw new Error(`Meta CAPI failed: ${responseText}`);
+  }
+
+  console.log(
+    `META PURCHASE SENT | event_id=${finalEventId} | ${cleanValue} ${currency} | ${paymentMethod} | ${payload.test_event_code ? "TEST EVENTS ONLY" : "LIVE"}`
+  );
+  console.log("META CAPI RESPONSE:", responseText);
+
+  return JSON.parse(responseText);
+}
+
+async function getBogToken() {
+  const clientId = requiredEnv("BOG_CLIENT_ID");
+  const clientSecret = requiredEnv("BOG_CLIENT_SECRET");
+  const basic = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
+
+  const response = await fetch(BOG_AUTH_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Basic ${basic}`,
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: new URLSearchParams({ grant_type: "client_credentials" }),
+  });
+
+  const text = await response.text();
+
+  if (!response.ok) throw new Error(`BOG auth failed: ${text}`);
+
+  return JSON.parse(text);
+}
+
+// Fetch the authoritative payment status straight from BOG.
+// The callback body itself is never trusted: anyone can POST to the callback URL.
+async function getBogPaymentDetails(bogOrderId) {
+  const tokenData = await getBogToken();
+
+  const response = await fetch(
+    `${BOG_RECEIPT_URL}/${encodeURIComponent(bogOrderId)}`,
+    {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${tokenData.access_token}`,
+        Accept: "application/json",
+      },
+    }
+  );
+
+  const text = await response.text();
+
+  if (!response.ok) throw new Error(`BOG receipt failed (${response.status}): ${text}`);
+
+  return JSON.parse(text);
+}
+
+async function getShopifyToken() {
+  const shop = requiredEnv("SHOPIFY_SHOP");
+  const clientId = requiredEnv("SHOPIFY_CLIENT_ID");
+  const clientSecret = requiredEnv("SHOPIFY_CLIENT_SECRET");
+
+  const response = await fetch(`https://${shop}/admin/oauth/access_token`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Accept: "application/json",
+    },
+    body: new URLSearchParams({
+      grant_type: "client_credentials",
+      client_id: clientId,
+      client_secret: clientSecret,
+    }),
+  });
+
+  const text = await response.text();
+
+  if (!response.ok) throw new Error(`Shopify token failed: ${text}`);
+
+  return JSON.parse(text).access_token;
+}
+
+async function shopifyGraphQL(query, variables = {}) {
+  const shop = requiredEnv("SHOPIFY_SHOP");
+  const token = await getShopifyToken();
+
+  const response = await fetch(`https://${shop}/admin/api/2026-04/graphql.json`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Shopify-Access-Token": token,
+    },
+    body: JSON.stringify({ query, variables }),
+  });
+
+  const json = await response.json();
+
+  if (!response.ok || json.errors) {
+    throw new Error(`Shopify GraphQL failed: ${JSON.stringify(json)}`);
+  }
+
+  return json.data;
+}
+
+async function getShopifyOrder(orderId) {
+  const gid = `gid://shopify/Order/${orderId}`;
+
+  const query = `
+    query GetOrder($id: ID!) {
+      node(id: $id) {
+        ... on Order {
+          id
+          name
+          email
+          phone
+          shippingAddress {
+            phone
+          }
+          displayFinancialStatus
+          totalOutstandingSet {
+            shopMoney {
+              amount
+              currencyCode
+            }
+          }
+          currentTotalPriceSet {
+            shopMoney {
+              amount
+              currencyCode
+            }
+          }
+        }
+      }
+    }
+  `;
+
+  const data = await shopifyGraphQL(query, { id: gid });
+
+  if (!data.node) throw new Error("Shopify order not found");
+
+  return data.node;
+}
+
+async function markShopifyOrderAsPaid(shopifyOrderGid) {
+  const mutation = `
+    mutation orderMarkAsPaid($input: OrderMarkAsPaidInput!) {
+      orderMarkAsPaid(input: $input) {
+        userErrors {
+          field
+          message
+        }
+        order {
+          id
+          name
+          displayFinancialStatus
+        }
+      }
+    }
+  `;
+
+  const data = await shopifyGraphQL(mutation, {
+    input: { id: shopifyOrderGid },
+  });
+
+  const errors = data.orderMarkAsPaid?.userErrors || [];
+
+  if (errors.length) {
+    throw new Error(`Shopify mark paid failed: ${JSON.stringify(errors)}`);
+  }
+
+  return data.orderMarkAsPaid.order;
+}
+
+async function createPendingShopifyOrder({
+  variantId,
+  quantity,
+  firstName,
+  lastName,
+  phone,
+  email,
+  city,
+  address1,
+}) {
+  const shop = requiredEnv("SHOPIFY_SHOP");
+  const token = await getShopifyToken();
+  const cleanQuantity = Math.max(1, Number(quantity || 1));
+  const normalizedPhone = normalizeGeorgianPhone(phone);
+
+  const payload = {
+    order: {
+      line_items: [
+        {
+          variant_id: Number(variantId),
+          quantity: cleanQuantity,
+        },
+      ],
+      financial_status: "pending",
+      email: email || undefined,
+      phone: normalizedPhone || undefined,
+      tags: `BOG Direct Checkout, ${STORE_NAME}`,
+      note: `Created from ${STORE_NAME} custom BOG direct checkout`,
+      shipping_address: {
+        first_name: firstName,
+        last_name: lastName,
+        phone: normalizedPhone,
+        address1,
+        city,
+        country: "Georgia",
+        country_code: "GE",
+      },
+      billing_address: {
+        first_name: firstName,
+        last_name: lastName,
+        phone: normalizedPhone,
+        address1,
+        city,
+        country: "Georgia",
+        country_code: "GE",
+      },
+      shipping_lines: [
+        {
+          title: "Delivery",
+          price: "0.00",
+          code: "delivery",
+        },
+      ],
+      send_receipt: false,
+      send_fulfillment_receipt: false,
+    },
+  };
+
+  const response = await fetch(`https://${shop}/admin/api/2026-04/orders.json`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Shopify-Access-Token": token,
+    },
+    body: JSON.stringify(payload),
+  });
+
+  const text = await response.text();
+
+  if (!response.ok) throw new Error(`Shopify order create failed: ${text}`);
+
+  return JSON.parse(text).order;
+}
+
+async function createBogOrderForShopifyOrder(orderId, order) {
+  const tokenData = await getBogToken();
+  const token = tokenData.access_token;
+  const appUrl = requiredEnv("APP_URL");
+
+  const outstanding = order.totalOutstandingSet?.shopMoney;
+  const currentTotal = order.currentTotalPriceSet?.shopMoney;
+
+  const amount =
+    outstanding?.amount && Number(outstanding.amount) > 0
+      ? outstanding.amount
+      : currentTotal.amount;
+
+  const currency = outstanding?.currencyCode || currentTotal.currencyCode || "GEL";
+
+  if (currency !== "GEL") {
+    throw new Error(`Unsupported currency: ${currency}. BOG needs GEL.`);
+  }
+
+  const payload = {
+    callback_url: `${appUrl}/api/bog/callback`,
+    external_order_id: `s${orderId}`.slice(0, 25),
+    purchase_units: {
+      currency: "GEL",
+      total_amount: Number(amount),
+      basket: [
+        {
+          product_id: `shopify-${orderId}`,
+          description: `${STORE_NAME} order ${order.name}`,
+          quantity: 1,
+          unit_price: Number(amount),
+        },
+      ],
+    },
+    redirect_urls: {
+      success: `${appUrl}/payment-success?order=${encodeURIComponent(order.name)}`,
+      fail: `${appUrl}/payment-failed?order=${encodeURIComponent(order.name)}`,
+    },
+    ttl: 30,
+  };
+
+  const response = await fetch(BOG_CREATE_ORDER_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      "Accept-Language": "ka",
+      Theme: "light",
+      "Idempotency-Key": crypto.randomUUID(),
+    },
+    body: JSON.stringify(payload),
+  });
+
+  const text = await response.text();
+
+  if (!response.ok) throw new Error(`BOG create order failed: ${text}`);
+
+  return JSON.parse(text);
+}
+
+async function createTestBogOrder({ amount }) {
+  const tokenData = await getBogToken();
+  const token = tokenData.access_token;
+  const appUrl = requiredEnv("APP_URL");
+
+  const payload = {
+    callback_url: `${appUrl}/api/bog/callback`,
+    external_order_id: `test-${Date.now()}`.slice(0, 25),
+    purchase_units: {
+      currency: "GEL",
+      total_amount: Number(amount),
+      basket: [
+        {
+          product_id: "test-product",
+          description: `${STORE_NAME} BOG test payment`,
+          quantity: 1,
+          unit_price: Number(amount),
+        },
+      ],
+    },
+    redirect_urls: {
+      success: `${appUrl}/payment-success`,
+      fail: `${appUrl}/payment-failed`,
+    },
+    ttl: 30,
+  };
+
+  const response = await fetch(BOG_CREATE_ORDER_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      "Accept-Language": "ka",
+      Theme: "light",
+      "Idempotency-Key": crypto.randomUUID(),
+    },
+    body: JSON.stringify(payload),
+  });
+
+  const text = await response.text();
+
+  if (!response.ok) throw new Error(`BOG create order failed: ${text}`);
+
+  return JSON.parse(text);
+}
+
+app.get("/", (req, res) => {
+  res.send(`
+    <h1>${escapeHtml(STORE_NAME)} BOG Payment Server</h1>
+    <p>Server is running.</p>
+  `);
+});
+
+app.get("/test-bog-auth", async (req, res) => {
+  try {
+    const tokenData = await getBogToken();
+
+    res.json({
+      ok: true,
+      message: "BOG auth OK",
+      token_type: tokenData.token_type,
+      expires_in: tokenData.expires_in,
+      access_token_preview: tokenData.access_token
+        ? `${tokenData.access_token.slice(0, 15)}...`
+        : null,
+    });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+app.get("/test-shopify-auth", async (req, res) => {
+  try {
+    const data = await shopifyGraphQL(`
+      query {
+        shop {
+          name
+          myshopifyDomain
+        }
+      }
+    `);
+
+    res.json({
+      ok: true,
+      message: "Shopify auth OK",
+      shop: data.shop,
+    });
+  } catch (error) {
+    res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+app.get("/test-payment", async (req, res) => {
+  try {
+    const bogOrder = await createTestBogOrder({ amount: 1 });
+    const redirectUrl = bogOrder._links?.redirect?.href;
+
+    if (!redirectUrl) {
+      return res.status(500).json({
+        ok: false,
+        error: "BOG did not return redirect URL",
+        bogOrder,
+      });
+    }
+
+    return res.redirect(302, redirectUrl);
+  } catch (error) {
+    return res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+app.get("/checkout", (req, res) => {
+  const variantId = String(req.query.variant_id || "");
+  const quantity = Math.min(99, Math.max(1, Math.floor(Number(req.query.quantity) || 1)));
+
+  if (!/^\d{1,20}$/.test(variantId)) {
+    return res.status(400).send(
+      renderErrorPage(STORE_PAGE, {
+        title: "პროდუქტი ვერ მოიძებნა",
+        message: "ბმული არასწორია. დაბრუნდით მაღაზიაში და სცადეთ თავიდან.",
+      })
+    );
+  }
+
+  // Product info is only for display. The real amount comes from the Shopify order.
+  res.send(
+    renderCheckoutPage(STORE_PAGE, {
+      variantId,
+      quantity,
+      productTitle: String(req.query.product_title || "არჩეული პროდუქტი").slice(0, 200),
+      variantTitle: String(req.query.variant_title || "").replace(/^Default Title$/i, "").slice(0, 200),
+      price: Math.max(0, Number(req.query.price) || 0),
+      imageUrl: /^https:\/\//.test(String(req.query.image_url || "")) ? String(req.query.image_url) : "",
+    })
+  );
+});
+
+app.post("/checkout", async (req, res) => {
+  try {
+    const {
+      variant_id,
+      quantity,
+      first_name,
+      last_name,
+      phone,
+      email,
+      city,
+      address1,
+    } = req.body;
+
+    if (!variant_id || !first_name || !last_name || !phone || !city || !address1) {
+      return res.status(400).send(
+        renderErrorPage(STORE_PAGE, {
+          title: "შეავსეთ ყველა ველი",
+          message: "სახელი, გვარი, ტელეფონი, ქალაქი და მისამართი სავალდებულოა.",
+        })
+      );
+    }
+
+    const createdOrder = await createPendingShopifyOrder({
+      variantId: variant_id,
+      quantity,
+      firstName: first_name,
+      lastName: last_name,
+      phone,
+      email,
+      city,
+      address1,
+    });
+
+    const numericOrderId = createdOrder.id;
+    const order = await getShopifyOrder(numericOrderId);
+    const bogOrder = await createBogOrderForShopifyOrder(numericOrderId, order);
+    const redirectUrl = bogOrder._links?.redirect?.href;
+
+    if (!redirectUrl) {
+      return res.status(500).json({
+        ok: false,
+        error: "BOG did not return redirect URL",
+        bogOrder,
+      });
+    }
+
+    return res.redirect(302, redirectUrl);
+  } catch (error) {
+    console.error("Custom checkout error:", error);
+    return res.status(500).send(
+      renderErrorPage(STORE_PAGE, {
+        title: "შეკვეთა ვერ შეიქმნა",
+        message: "ტექნიკური შეფერხების გამო შეკვეთა ვერ შეიქმნა. სცადეთ თავიდან ან დაგვიკავშირდით.",
+      })
+    );
+  }
+});
+
+
+// Lightweight protection for the public storefront -> server Purchase endpoint.
+const metaPurchaseRate = new Map();
+
+// Uses Express's "trust proxy" setting, so a client cannot fake its IP
+// by sending its own X-Forwarded-For header.
+function getRequestIp(req) {
+  return req.ip || req.socket?.remoteAddress || "";
+}
+
+function allowMetaPurchaseRequest(ip) {
+  const now = Date.now();
+  const windowMs = 10 * 60 * 1000;
+  const maxRequests = 20;
+
+  const previous = metaPurchaseRate.get(ip) || [];
+  const fresh = previous.filter((time) => now - time < windowMs);
+
+  if (fresh.length >= maxRequests) {
+    metaPurchaseRate.set(ip, fresh);
+    return false;
+  }
+
+  fresh.push(now);
+  metaPurchaseRate.set(ip, fresh);
+  return true;
+}
+
+
+app.get("/test-meta-config", (req, res) => {
+  res.json({
+    ok: true,
+    pixel_id: process.env.META_PIXEL_ID || null,
+    access_token_configured: Boolean(process.env.META_ACCESS_TOKEN),
+    graph_version: process.env.META_GRAPH_VERSION || "v26.0",
+    test_event_code_configured: Boolean(process.env.META_TEST_EVENT_CODE),
+  });
+});
+
+app.get("/test-meta-purchase", async (req, res) => {
+  try {
+    if (!process.env.META_TEST_EVENT_CODE) {
+      return res.status(400).json({
+        ok: false,
+        error: "META_TEST_EVENT_CODE is not configured on the server",
+      });
+    }
+
+    const testId = `${META_EVENT_ID_PREFIX}test_${Date.now()}`;
+
+    const result = await sendMetaPurchase({
+      eventId: testId,
+      value: 1,
+      currency: "GEL",
+      paymentMethod: "test",
+      contentName: `${STORE_NAME} Meta CAPI Test`,
+      contentIds: ["meta-test"],
+      contents: [{ id: "meta-test", quantity: 1, item_price: 1 }],
+      eventSourceUrl: STORE_URL,
+      clientIpAddress: getRequestIp(req),
+      clientUserAgent: req.headers["user-agent"] || "",
+      testMode: true,
+    });
+
+    return res.json({
+      ok: true,
+      event_id: testId,
+      meta: result,
+    });
+  } catch (error) {
+    console.error("Meta test purchase error:", error);
+    return res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+// Origin can be missing or "null" (privacy settings, sendBeacon edge cases).
+// Accept the request if Origin OR Referer belongs to the store domain.
+function isStoreRequest(req) {
+  const origin = req.headers.origin || "";
+  if (STORE_ALLOWED_ORIGINS.has(origin)) return true;
+
+  const referer = req.headers.referer || req.headers.referrer || "";
+  try {
+    const refOrigin = new URL(referer).origin;
+    return STORE_ALLOWED_ORIGINS.has(refOrigin);
+  } catch (error) {
+    return false;
+  }
+}
+
+// Form / beacon bodies send arrays as JSON strings. Accept both shapes.
+function parseMaybeJsonArray(value) {
+  if (Array.isArray(value)) return value;
+  if (typeof value === "string" && value.trim()) {
+    try {
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (error) {
+      return [];
+    }
+  }
+  return [];
+}
+
+// Remember recently processed event_ids so a double click / retry
+// never sends two Purchases (Meta also dedupes by event_id).
+const recentMetaEventIds = new Map();
+function alreadyProcessed(eventId) {
+  const now = Date.now();
+  for (const [id, time] of recentMetaEventIds) {
+    if (now - time > 60 * 60 * 1000) recentMetaEventIds.delete(id);
+  }
+  if (recentMetaEventIds.has(eventId)) return true;
+  recentMetaEventIds.set(eventId, now);
+  return false;
+}
+
+app.post("/api/meta/purchase", async (req, res) => {
+  const body = req.body || {};
+
+  // Log EVERY request before validation, so rejected requests are visible.
+  console.log(
+    "META PURCHASE REQUEST |",
+    JSON.stringify({
+      origin: req.headers.origin || null,
+      referer: req.headers.referer || null,
+      content_type: req.headers["content-type"] || null,
+      event_id: body.event_id || null,
+      value: body.value || null,
+      payment_method: body.payment_method || null,
+      has_phone: Boolean(body.phone),
+      has_fbp: Boolean(body.fbp),
+      has_fbc: Boolean(body.fbc),
+      test: body.test || null,
+    })
+  );
+
+  try {
+    if (!isStoreRequest(req)) {
+      console.warn("META PURCHASE REJECTED | origin/referer not allowed");
+      return res.status(403).json({ ok: false, error: "Origin not allowed" });
+    }
+
+    const ip = getRequestIp(req);
+
+    if (!allowMetaPurchaseRequest(ip || "unknown")) {
+      console.warn("META PURCHASE REJECTED | rate limit | ip=", ip);
+      return res.status(429).json({ ok: false, error: "Too many requests" });
+    }
+
+    const {
+      event_id,
+      value,
+      phone = "",
+      payment_method = "",
+      content_name = "",
+      event_source_url = STORE_URL,
+      fbp = "",
+      fbc = "",
+      test = "",
+    } = body;
+
+    const cleanValue = Number(value);
+    const cleanMethod = String(payment_method || "").normalize("NFC").trim();
+
+    if (!event_id || !String(event_id).startsWith(META_EVENT_ID_PREFIX)) {
+      console.warn("META PURCHASE REJECTED | invalid event_id:", event_id);
+      return res.status(400).json({ ok: false, error: "Invalid event_id" });
+    }
+
+    if (!Number.isFinite(cleanValue) || cleanValue <= 0 || cleanValue > 1000000) {
+      console.warn("META PURCHASE REJECTED | invalid value:", value);
+      return res.status(400).json({ ok: false, error: "Invalid value" });
+    }
+
+    const allowedMethods = new Set([
+      "ნაღდი ანგარიშსწორება",
+      "განვადება",
+    ]);
+
+    if (!allowedMethods.has(cleanMethod)) {
+      console.warn("META PURCHASE REJECTED | invalid payment_method:", payment_method);
+      return res.status(400).json({ ok: false, error: "Invalid payment method" });
+    }
+
+    const eventId = String(event_id).slice(0, 200);
+
+    if (alreadyProcessed(eventId)) {
+      console.log("META PURCHASE SKIPPED | duplicate event_id:", eventId);
+      return res.json({ ok: true, duplicate: true });
+    }
+
+    let sourceUrl = String(event_source_url || STORE_URL);
+    try {
+      const parsed = new URL(sourceUrl);
+      if (!STORE_ALLOWED_ORIGINS.has(parsed.origin)) sourceUrl = STORE_URL;
+    } catch (error) {
+      sourceUrl = STORE_URL;
+    }
+
+    const result = await sendMetaPurchase({
+      eventId,
+      value: cleanValue,
+      currency: "GEL",
+      phone,
+      paymentMethod: cleanMethod,
+      contentName: content_name,
+      contentIds: parseMaybeJsonArray(body.content_ids),
+      contents: parseMaybeJsonArray(body.contents),
+      eventSourceUrl: sourceUrl,
+      fbp,
+      fbc,
+      clientIpAddress: ip,
+      clientUserAgent: req.headers["user-agent"] || "",
+      testMode: String(test) === "1",
+    });
+
+    return res.json({ ok: true, meta: result });
+  } catch (error) {
+    // Let a retry with the same event_id go through if Meta failed.
+    if (body.event_id) recentMetaEventIds.delete(String(body.event_id).slice(0, 200));
+    console.error("Meta purchase endpoint error:", error);
+    return res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+app.post("/api/bog/callback", async (req, res) => {
+  try {
+    const callbackBody = req.body?.body || req.body || {};
+    const bogOrderId = callbackBody.order_id;
+
+    // Log only what is needed to trace a payment: no card, payer or auth data.
+    console.log(
+      "BOG CALLBACK |",
+      JSON.stringify({
+        event: req.body?.event || null,
+        order_id: bogOrderId || null,
+        external_order_id: callbackBody.external_order_id || null,
+        status: callbackBody.order_status?.key || null,
+        amount: callbackBody.purchase_units?.transfer_amount || null,
+        currency: callbackBody.purchase_units?.currency_code || null,
+        code: callbackBody.payment_detail?.code || null,
+      })
+    );
+
+    if (!bogOrderId || typeof bogOrderId !== "string" || !/^[\w-]{1,100}$/.test(bogOrderId)) {
+      console.warn("BOG callback ignored. Missing/invalid order_id:", bogOrderId);
+      return res.sendStatus(200);
+    }
+
+    // Re-read the payment from BOG. Only BOG's own answer decides what happens next.
+    const payment = await getBogPaymentDetails(bogOrderId);
+    const status = payment.order_status?.key;
+    const externalOrderId = payment.external_order_id;
+
+    if (status !== "completed") {
+      console.log("BOG callback ignored. Verified status:", status, "| bog order:", bogOrderId);
+      return res.sendStatus(200);
+    }
+
+    if (typeof externalOrderId !== "string" || !/^s\d+$/.test(externalOrderId)) {
+      console.log("BOG callback ignored. Unknown external_order_id:", externalOrderId);
+      return res.sendStatus(200);
+    }
+
+    const numericOrderId = externalOrderId.slice(1);
+    const shopifyOrderGid = `gid://shopify/Order/${numericOrderId}`;
+
+    // Read the Shopify order first. This makes callback retries safer.
+    let shopifyOrder = await getShopifyOrder(numericOrderId);
+
+    // Mark paid only if Shopify does not already report PAID.
+    if (shopifyOrder.displayFinancialStatus !== "PAID") {
+      const paidCurrency = payment.purchase_units?.currency_code || "GEL";
+      const paidAmount = Number(
+        payment.purchase_units?.transfer_amount || payment.purchase_units?.request_amount
+      );
+      const outstanding = Number(shopifyOrder.totalOutstandingSet?.shopMoney?.amount || 0);
+      const expectedAmount =
+        outstanding > 0
+          ? outstanding
+          : Number(shopifyOrder.currentTotalPriceSet?.shopMoney?.amount || 0);
+
+      if (
+        paidCurrency !== "GEL" ||
+        !Number.isFinite(paidAmount) ||
+        paidAmount + 0.009 < expectedAmount
+      ) {
+        console.error(
+          `BOG AMOUNT MISMATCH - order NOT marked paid | ${shopifyOrder.name} | paid=${paidAmount} ${paidCurrency} | expected=${expectedAmount} GEL | bog order=${bogOrderId}`
+        );
+        return res.sendStatus(200);
+      }
+
+      const paidOrder = await markShopifyOrderAsPaid(shopifyOrderGid);
+      console.log("Shopify order marked as paid:", paidOrder);
+
+      // Refresh order data after payment status update.
+      shopifyOrder = await getShopifyOrder(numericOrderId);
+    } else {
+      console.log("Shopify order already paid:", shopifyOrder.name);
+    }
+
+    const money = shopifyOrder.currentTotalPriceSet?.shopMoney;
+
+    const orderEmail = shopifyOrder.email || "";
+    const orderPhone =
+      shopifyOrder.phone ||
+      shopifyOrder.shippingAddress?.phone ||
+      "";
+
+    const value = Number(money?.amount || 0);
+    const currency = money?.currencyCode || "GEL";
+
+    if (!(value > 0)) {
+      throw new Error(
+        `Meta Purchase not sent because Shopify order value is invalid: ${money?.amount}`
+      );
+    }
+
+    await sendMetaPurchase({
+      shopifyOrderId: numericOrderId,
+      value,
+      currency,
+      email: orderEmail,
+      phone: orderPhone,
+      paymentMethod: "bog",
+    });
+
+    return res.sendStatus(200);
+  } catch (error) {
+    console.error("BOG callback error:", error);
+    return res.sendStatus(500);
+  }
+});
+
+app.get("/payment-success", (req, res) => {
+  res.send(renderPaymentSuccess(STORE_PAGE, { orderName: String(req.query.order || "").slice(0, 40) }));
+});
+
+app.get("/payment-failed", (req, res) => {
+  res.send(renderPaymentFailed(STORE_PAGE, { orderName: String(req.query.order || "").slice(0, 40) }));
+});
+
+app.listen(PORT, HOST, () => {
+  console.log(`Server running on ${HOST}:${PORT}`);
+});

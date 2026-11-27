@@ -1,0 +1,25 @@
+# /etc/systemd/system/organical-bog.service
+[Unit]
+Description=Organical BOG payment bridge (Node.js)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=organical
+Group=organical
+WorkingDirectory=/opt/organical-bog-payment
+EnvironmentFile=/etc/organical-bog-payment.env
+ExecStart=/usr/bin/node server.js
+Restart=always
+RestartSec=5
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/opt/organical-bog-payment
+
+[Install]
+WantedBy=multi-user.target
