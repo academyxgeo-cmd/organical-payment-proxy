@@ -19,7 +19,7 @@ const realFetch = globalThis.fetch;
 
 // ---- fakes -----------------------------------------------------------------
 const PRICES = { 44207858778230: 58, 44208420847734: 69.99, 49519546400886: 67 };
-const db = { orders: new Map(), nextOrder: 7000000000001, bog: new Map(), nextBog: 1, meta: [], shopifyCreates: [] };
+const db = { orders: new Map(), nextOrder: 7000000000001, bog: new Map(), nextBog: 1, meta: [], shopifyCreates: [], failExtras: false };
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
@@ -42,7 +42,6 @@ function orderNode(order) {
       nodes: order.lines.map((line) => ({
         title: `Product ${line.variantId}`,
         quantity: line.quantity,
-        variant: { legacyResourceId: String(line.variantId) },
         originalUnitPriceSet: { shopMoney: { amount: line.price.toFixed(2) } },
       })),
     },
@@ -80,6 +79,12 @@ globalThis.fetch = async (input, init = {}) => {
 
   if (url.endsWith("/graphql.json")) {
     const { query, variables } = JSON.parse(init.body);
+    // The real app has order scopes only (no read_products): asking for a line's variant or
+    // product makes Shopify answer with an error. v1.1.0 did that and every payment failed.
+    if (/\b(variant|product)\s*\{/.test(query)) {
+      return json({ errors: [{ message: "Access denied for variant field. Required access: `read_products` access scope." }] });
+    }
+    if (query.includes("GetOrderExtras") && db.failExtras) return json({ errors: [{ message: "extras down" }] });
     if (query.includes("orderMarkAsPaid")) {
       const order = db.orders.get(variables.input.id.split("/").pop());
       order.paid = true;
@@ -196,7 +201,8 @@ await test("storefront post: whole cart in ONE order, region fee, back to the st
   assert.equal(bog.payload.purchase_units.total_amount, 206.98);
   assert.equal(bog.payload.redirect_urls.success, `https://organical.ge/cart?og_paid=1&order=${encodeURIComponent(order.name)}`);
   assert.equal(bog.payload.redirect_urls.fail, "https://organical.ge/cart?og_pay=fail");
-  assert.deepEqual(order.attributes.map((a) => a.key).sort(), ["og_fbp", "og_source", "og_url"]);
+  assert.deepEqual(order.attributes.map((a) => a.key).sort(), ["og_fbp", "og_items", "og_source", "og_url"]);
+  assert.equal(order.attributes.find((a) => a.key === "og_items").value, "44208420847734:2,44207858778230:1");
 });
 
 await test("prices in the request are ignored; a different shown total asks to confirm", async () => {
@@ -311,6 +317,36 @@ await test("bank callback: underpaid or not completed -> order stays unpaid", as
   bog.status = "completed";
   await call();
   assert.equal(order.paid, true);
+});
+
+await test("order details unavailable: the payment and the paid mark still go through", async () => {
+  db.failExtras = true;
+  try {
+    const res = await post("/checkout", { ...buyer, v: "1", source: "cart", items: "44207858778230:1", city: "თბილისი", client_total: "65.00" });
+    assert.equal(res.status, 302);
+    const order = lastOrder();
+    const [bogId] = lastBog();
+    const cb = await realFetch(BASE + "/api/bog/callback", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ body: { order_id: bogId } }),
+    });
+    assert.equal(cb.status, 200);
+    assert.equal(order.paid, true);
+    const event = db.meta.at(-1).data[0];
+    assert.equal(event.event_id, `purchase_${order.id}`);
+    assert.equal(event.custom_data.value, 65);
+    assert.equal(event.custom_data.content_ids, undefined);
+
+    // a different shown total: the confirm page still appears, just without the line list
+    const confirm = await post("/checkout", { ...buyer, v: "1", source: "cart", items: "44207858778230:1", city: "თბილისი", client_total: "1.00" });
+    const html = await confirm.text();
+    assert.equal(confirm.status, 200);
+    assert.match(html, /გადაამოწმეთ თანხა/);
+    assert.match(html, /65\.00₾/);
+  } finally {
+    db.failExtras = false;
+  }
 });
 
 await test("a forged callback for an unknown bank order does nothing", async () => {
