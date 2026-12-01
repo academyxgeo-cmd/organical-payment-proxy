@@ -3,6 +3,27 @@
 Node.js/Express bridge for Organical.ge BOG direct checkout (Shopify order → BOG payment → mark paid + Meta CAPI Purchase).
 The store is configurable (`STORE_NAME`, `STORE_DOMAIN`), so the same code can serve another Shopify shop.
 
+## Flow (v1.1 — whole cart + delivery fee)
+
+```
+organical.ge cart / product page
+   └─ storefront Custom Checkout form (name, phone, city, address)      theme: snippets/og-cart-checkout.liquid
+        └─ POST /checkout   v=1, items=<variant>:<qty>,…, buyer fields, client_total
+             ├─ ONE pending Shopify order: every line (Shopify prices) + shipping line 7 / 9 GEL by city
+             ├─ total differs from client_total → "გადაამოწმეთ თანხა" page → POST /checkout/pay
+             └─ BOG order for the Shopify total → bank page
+                  └─ POST /api/bog/callback → receipt re-read from BOG → order marked paid → Meta Purchase
+                       └─ buyer returns to organical.ge/cart?og_paid=1 (cart emptied) or ?og_pay=fail
+```
+
+- `GET /checkout?variant_id=…&quantity=…` (this server's own page) still works for old product links; it now shows
+  and charges the delivery fee too. `GET /checkout?items=…` is accepted as well.
+- Money never comes from the request: lines are priced by Shopify, delivery by `SHIPPING_TBILISI` / `SHIPPING_OTHER`.
+- Discount codes are not applied (the shop has none). If they are introduced, add them here before offering them in the cart.
+- Every POST /checkout leaves a pending Shopify order; unpaid ones stay "Payment pending" in the admin.
+
+`npm test` runs the whole flow offline (Shopify, the bank and Meta are faked — nothing real is created).
+
 ## Environment variables
 
 See [deploy/env.example](deploy/env.example). Required:
@@ -16,7 +37,7 @@ Store: `STORE_NAME` (Organical), `STORE_DOMAIN` (organical.ge), `STORE_LOGO_URL`
 `META_EVENT_ID_PREFIX` (`organical_purchase_`).
 
 Optional: `PORT` (3000), `HOST` (127.0.0.1, or 0.0.0.0 on Render), `TRUST_PROXY` (`loopback`),
-`META_GRAPH_VERSION`, `META_TEST_EVENT_CODE`, `TEST_ENDPOINTS_TOKEN`.
+`SHIPPING_TBILISI` (7), `SHIPPING_OTHER` (9), `META_GRAPH_VERSION`, `META_TEST_EVENT_CODE`, `TEST_ENDPOINTS_TOKEN`.
 
 ## Security notes
 
@@ -24,6 +45,8 @@ Optional: `PORT` (3000), `HOST` (127.0.0.1, or 0.0.0.0 on Render), `TRUST_PROXY`
   (`GET /payments/v1/receipt/{order_id}`) and marks the Shopify order paid only if BOG says
   `completed`, and the paid amount covers the order total.
 - `/test-*` endpoints return 404 unless `TEST_ENDPOINTS_TOKEN` is set and passed as `?token=...`.
+- `POST /checkout` is rate limited per IP (30 per 10 minutes) and accepts only `<digits>:<digits>` item lists (max 20 lines, 99 per line).
+- `POST /checkout/pay` needs the signature printed on the amount-confirmation page (HMAC of the order id).
 
 ## Deploy on a Linux server (nginx + systemd)
 

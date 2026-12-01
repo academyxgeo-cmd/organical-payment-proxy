@@ -273,9 +273,14 @@ function steps(active) {
 
 const CITIES = ["თბილისი", "ბათუმი", "ქუთაისი", "რუსთავი", "გორი", "ზუგდიდი", "ფოთი", "თელავი", "ხაშური", "სამტრედია", "ზესტაფონი", "მარნეული", "ახალციხე", "ოზურგეთი", "ქობულეთი", "მცხეთა"];
 
-export function renderCheckoutPage(store, { variantId, quantity, productTitle, variantTitle, price, imageUrl }) {
+// items: [{ variantId, quantity }] - posted back as "items" (id:qty,id:qty).
+// shipping: { tbilisi, other } - delivery fee in GEL; the page shows it as soon as a city is typed.
+// price / titles / image come from the link and are display only: the server charges what Shopify says,
+// and if that differs from the total shown here the buyer is asked to confirm the real amount.
+export function renderCheckoutPage(store, { items, quantity, productTitle, variantTitle, price, imageUrl, shipping }) {
   const total = price * quantity;
   const hasPrice = price > 0;
+  const itemsValue = items.map((item) => `${item.variantId}:${item.quantity}`).join(",");
 
   const image = imageUrl
     ? `<img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(productTitle)}" />`
@@ -292,8 +297,8 @@ export function renderCheckoutPage(store, { variantId, quantity, productTitle, v
 
   <div class="grid">
     <form class="card" method="POST" action="/checkout" id="checkout-form" novalidate>
-      <input type="hidden" name="variant_id" value="${escapeHtml(variantId)}" />
-      <input type="hidden" name="quantity" value="${escapeHtml(quantity)}" />
+      <input type="hidden" name="items" value="${escapeHtml(itemsValue)}" />
+      <input type="hidden" name="client_total" value="" id="client-total" />
 
       <div class="group">
         <h2>საკონტაქტო მონაცემები</h2>
@@ -314,7 +319,7 @@ export function renderCheckoutPage(store, { variantId, quantity, productTitle, v
 
       <button class="btn" type="submit" id="pay-btn">
         <span data-label>გადახდა ბარათით</span>
-        <span class="btn__end">${hasPrice ? `<em>${money(total)}</em>` : ""}<i><span class="spin"></span>${ICONS.card}</i></span>
+        <span class="btn__end">${hasPrice ? `<em data-total>${money(total)}</em>` : ""}<i><span class="spin"></span>${ICONS.card}</i></span>
       </button>
       <p class="note">დაჭერის შემდეგ გადახვალთ <b>საქართველოს ბანკის</b> დაცულ გვერდზე.<br />ბარათის მონაცემები ჩვენთან არ ინახება.</p>
     </form>
@@ -331,9 +336,9 @@ export function renderCheckoutPage(store, { variantId, quantity, productTitle, v
       <ul class="lines">
         ${hasPrice ? `<li><span>ფასი</span><span>${money(price)}</span></li>` : ""}
         <li><span>რაოდენობა</span><span>${escapeHtml(quantity)}</span></li>
-        <li><span>მიწოდება</span><span class="free">უფასო</span></li>
+        <li><span>მიწოდება</span><span id="ship-fee">თბილისი ${money(shipping.tbilisi)} · სხვა ${money(shipping.other)}</span></li>
       </ul>
-      <div class="total"><span>სულ</span><strong>${hasPrice ? money(total) : "—"}</strong></div>
+      <div class="total"><span>სულ</span><strong data-total>${hasPrice ? money(total) : "—"}</strong></div>
       ${helpBlock(store)}
     </aside>
   </div>`;
@@ -346,7 +351,32 @@ export function renderCheckoutPage(store, { variantId, quantity, productTitle, v
   var btn = document.getElementById("pay-btn");
   var label = btn.querySelector("[data-label]");
   var original = label.textContent;
+
+  // Delivery fee by city. Same rule as the server (isTbilisi in server.js); the server decides the real amount.
+  var SHIP = ${JSON.stringify({ tbilisi: Number(shipping.tbilisi), other: Number(shipping.other) })};
+  var SUBTOTAL = ${hasPrice ? Number(total.toFixed(2)) : "null"};
+  var city = form.querySelector("input[name=city]");
+  var feeEl = document.getElementById("ship-fee");
+  var feeHint = feeEl.textContent;
+  var clientTotal = document.getElementById("client-total");
+  function gel(n) { return n.toFixed(2) + "₾"; }
+  function isTbilisi(v) { return /^(თბილის|tbilis|тбилис|tiflis)/.test(String(v).trim().toLowerCase()); }
+  function showTotal(amount, final) {
+    document.querySelectorAll("[data-total]").forEach(function (n) { n.textContent = amount == null ? "—" : gel(amount); });
+    clientTotal.value = final && amount != null ? amount.toFixed(2) : "";
+  }
+  function updateDelivery() {
+    if (!city.value.trim()) { feeEl.textContent = feeHint; showTotal(SUBTOTAL, false); return; }
+    var fee = isTbilisi(city.value) ? SHIP.tbilisi : SHIP.other;
+    feeEl.textContent = gel(fee);
+    showTotal(SUBTOTAL == null ? null : SUBTOTAL + fee, true);
+  }
+  city.addEventListener("input", updateDelivery);
+  city.addEventListener("change", updateDelivery);
+  updateDelivery();
+
   form.addEventListener("submit", function (e) {
+    updateDelivery();
     var firstBad = null;
     form.querySelectorAll("input[required]").forEach(function (input) {
       var field = input.closest(".field");
@@ -382,6 +412,64 @@ export function renderCheckoutPage(store, { variantId, quantity, productTitle, v
 </script>`;
 
   return layout(store, { title: "შეკვეთის გაფორმება", body, script });
+}
+
+// Shown instead of going to the bank when the order's real total (from Shopify) is not the
+// total the buyer saw. Lists what will be charged; "გადახდა" posts to /checkout/pay.
+export function renderConfirmAmountPage(
+  store,
+  { orderId, orderName, source, signature, lines, shippingTitle, shippingPrice, total, shownTotal }
+) {
+  const body = `
+  <a class="back" href="${escapeHtml(store.url)}/cart">${ICONS.back} კალათაში დაბრუნება</a>
+  <p class="eyebrow">შეკვეთის გაფორმება</p>
+  <h1>გადაამოწმეთ თანხა</h1>
+  <p class="lead">შეკვეთის ჯამი განსხვავდება იმისგან, რაც მაღაზიაში გამოჩნდა (${money(shownTotal)}). გადახდამდე ნახეთ ზუსტი თანხა.</p>
+  ${steps(1)}
+
+  <section class="card" style="max-width:560px">
+    <h2>შეკვეთა ${escapeHtml(orderName)}</h2>
+    <ul class="lines" style="margin-top:0">
+      ${lines
+        .map(
+          (line) =>
+            `<li><span>${escapeHtml(line.title)} × ${escapeHtml(line.quantity)}</span><span>${money(line.price * line.quantity)}</span></li>`
+        )
+        .join("")}
+      <li><span>${escapeHtml(shippingTitle)}</span><span>${money(shippingPrice)}</span></li>
+    </ul>
+    <div class="total"><span>სულ გადასახდელი</span><strong>${money(total)}</strong></div>
+
+    <form method="POST" action="/checkout/pay" id="confirm-form" style="margin-top:18px">
+      <input type="hidden" name="order" value="${escapeHtml(orderId)}" />
+      <input type="hidden" name="source" value="${escapeHtml(source)}" />
+      <input type="hidden" name="signature" value="${escapeHtml(signature)}" />
+      <button class="btn" type="submit" id="pay-btn">
+        <span data-label>გადახდა ბარათით</span>
+        <span class="btn__end"><em>${money(total)}</em><i><span class="spin"></span>${ICONS.card}</i></span>
+      </button>
+    </form>
+    <p class="note">დაჭერის შემდეგ გადახვალთ <b>საქართველოს ბანკის</b> დაცულ გვერდზე.</p>
+    ${helpBlock(store)}
+  </section>`;
+
+  const script = `<script>
+(function () {
+  var form = document.getElementById("confirm-form");
+  var btn = document.getElementById("pay-btn");
+  form.addEventListener("submit", function (e) {
+    if (btn.disabled) { e.preventDefault(); return; }
+    btn.disabled = true;
+    btn.classList.add("is-busy");
+  });
+  window.addEventListener("pageshow", function () {
+    btn.disabled = false;
+    btn.classList.remove("is-busy");
+  });
+})();
+</script>`;
+
+  return layout(store, { title: "გადაამოწმეთ თანხა", body, script });
 }
 
 export function renderPaymentSuccess(store, { orderName }) {

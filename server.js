@@ -4,6 +4,7 @@ import path from "path";
 import { fileURLToPath } from "url";
 import {
   renderCheckoutPage,
+  renderConfirmAmountPage,
   renderPaymentSuccess,
   renderPaymentFailed,
   renderErrorPage,
@@ -124,6 +125,109 @@ function normalizeGeorgianPhone(phone = "") {
   if (cleaned.startsWith("5") && cleaned.length === 9) return `+995${cleaned}`;
 
   return cleaned;
+}
+
+
+// -----------------------------
+// ORDER INPUT: cart lines + delivery fee
+// -----------------------------
+
+// Delivery fee in GEL, by city. Keep equal to the storefront theme settings
+// (Theme settings -> "Organical · გადახდა"), otherwise the buyer is asked to
+// confirm the amount on an extra page (see the client_total check in POST /checkout).
+function envMoney(name, fallback) {
+  const raw = process.env[name];
+  const value = Number(raw);
+  return raw !== undefined && raw !== "" && Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+const SHIPPING_TBILISI = envMoney("SHIPPING_TBILISI", 7);
+const SHIPPING_OTHER = envMoney("SHIPPING_OTHER", 9);
+const STORE_SHIPPING = { tbilisi: SHIPPING_TBILISI, other: SHIPPING_OTHER };
+
+// The same test runs in the browser on the checkout page (pages.js) - keep them equal.
+function isTbilisi(city = "") {
+  return /^(თბილის|tbilis|тбилис|tiflis)/.test(String(city).trim().toLowerCase());
+}
+
+function shippingFor(city) {
+  const tbilisi = isTbilisi(city);
+
+  return {
+    zone: tbilisi ? "tbilisi" : "region",
+    price: tbilisi ? SHIPPING_TBILISI : SHIPPING_OTHER,
+    title: tbilisi ? "მიწოდება — თბილისი" : "მიწოდება — რეგიონი",
+  };
+}
+
+const MAX_ORDER_LINES = 20;
+const MAX_LINE_QUANTITY = 99;
+
+// What is being bought. Two accepted shapes:
+//   items=<variant_id>:<qty>,<variant_id>:<qty>   (whole cart, sent by the storefront)
+//   variant_id=<id>&quantity=<n>                   (one product, old links)
+// Only ids and quantities are read. Prices always come from Shopify.
+// Returns [] when anything is malformed, so a bad request never becomes a partial order.
+function parseItems(source = {}) {
+  const lines = new Map();
+
+  const add = (id, quantity) => {
+    const variantId = String(id ?? "").trim();
+    if (!/^\d{1,20}$/.test(variantId)) return false;
+
+    const clean = Math.min(MAX_LINE_QUANTITY, Math.max(1, Math.floor(Number(quantity) || 1)));
+    lines.set(variantId, Math.min(MAX_LINE_QUANTITY, (lines.get(variantId) || 0) + clean));
+    return true;
+  };
+
+  const raw = String(source.items ?? "").trim();
+
+  if (raw) {
+    for (const part of raw.split(",")) {
+      if (!part.trim()) continue;
+      // exactly "<digits>:<digits>" (or just "<digits>" = 1 piece); anything else spoils the request
+      const match = part.trim().match(/^(\d{1,20})(?::(\d{1,3}))?$/);
+      if (!match || !add(match[1], match[2] ?? 1)) return [];
+    }
+  } else if (source.variant_id) {
+    if (!add(source.variant_id, source.quantity)) return [];
+  }
+
+  if (lines.size > MAX_ORDER_LINES) return [];
+
+  return [...lines].map(([variantId, quantity]) => ({ variantId, quantity }));
+}
+
+function cleanText(value, max = 200) {
+  return String(value ?? "").replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+// Signs "<order id>:<source>" for the amount-confirmation page, so only a buyer who was
+// shown that page can start the payment for that pending order.
+function signOrder(orderId, source) {
+  return crypto
+    .createHmac("sha256", requiredEnv("BOG_CLIENT_SECRET"))
+    .update(`pay:${orderId}:${source}`)
+    .digest("hex");
+}
+
+function validOrderSignature(orderId, source, signature) {
+  const expected = Buffer.from(signOrder(orderId, source));
+  const given = Buffer.from(String(signature || ""));
+
+  return expected.length === given.length && crypto.timingSafeEqual(expected, given);
+}
+
+// Browser details of the buyer, kept in memory until the bank confirms the payment
+// (better Meta matching). Lost on restart - the Purchase event is still sent without them.
+const orderClientInfo = new Map();
+
+function rememberClientInfo(orderId, info) {
+  const now = Date.now();
+  for (const [id, saved] of orderClientInfo) {
+    if (now - saved.time > 3 * 60 * 60 * 1000) orderClientInfo.delete(id);
+  }
+  orderClientInfo.set(String(orderId), { ...info, time: now });
 }
 
 
@@ -377,10 +481,39 @@ async function getShopifyOrder(orderId) {
           name
           email
           phone
+          tags
           shippingAddress {
             phone
           }
           displayFinancialStatus
+          customAttributes {
+            key
+            value
+          }
+          currentSubtotalPriceSet {
+            shopMoney {
+              amount
+            }
+          }
+          totalShippingPriceSet {
+            shopMoney {
+              amount
+            }
+          }
+          lineItems(first: 50) {
+            nodes {
+              title
+              quantity
+              variant {
+                legacyResourceId
+              }
+              originalUnitPriceSet {
+                shopMoney {
+                  amount
+                }
+              }
+            }
+          }
           totalOutstandingSet {
             shopMoney {
               amount
@@ -435,34 +568,56 @@ async function markShopifyOrderAsPaid(shopifyOrderGid) {
   return data.orderMarkAsPaid.order;
 }
 
+// Amount still to be paid for an order (GEL), as Shopify reports it.
+function orderAmount(order) {
+  const outstanding = Number(order.totalOutstandingSet?.shopMoney?.amount || 0);
+
+  return outstanding > 0
+    ? outstanding
+    : Number(order.currentTotalPriceSet?.shopMoney?.amount || 0);
+}
+
+function orderAttribute(order, key) {
+  const found = (order.customAttributes || []).find((attribute) => attribute.key === key);
+
+  return found?.value || "";
+}
+
+// items: [{ variantId, quantity }] - one Shopify order with every line.
+// shipping: { title, price } from shippingFor(city).
+// attributes: { name: value } saved on the order ("Additional details" in Shopify admin).
 async function createPendingShopifyOrder({
-  variantId,
-  quantity,
+  items,
   firstName,
   lastName,
   phone,
   email,
   city,
   address1,
+  shipping,
+  attributes = {},
 }) {
   const shop = requiredEnv("SHOPIFY_SHOP");
   const token = await getShopifyToken();
-  const cleanQuantity = Math.max(1, Number(quantity || 1));
   const normalizedPhone = normalizeGeorgianPhone(phone);
+
+  const noteAttributes = Object.entries(attributes)
+    .filter(([, value]) => value !== undefined && value !== null && String(value) !== "")
+    .map(([name, value]) => ({ name, value: String(value).slice(0, 500) }));
 
   const payload = {
     order: {
-      line_items: [
-        {
-          variant_id: Number(variantId),
-          quantity: cleanQuantity,
-        },
-      ],
+      // variant_id + quantity only: Shopify fills in the titles and the prices itself.
+      line_items: items.map((item) => ({
+        variant_id: Number(item.variantId),
+        quantity: item.quantity,
+      })),
       financial_status: "pending",
       email: email || undefined,
       phone: normalizedPhone || undefined,
       tags: `BOG Direct Checkout, ${STORE_NAME}`,
       note: `Created from ${STORE_NAME} custom BOG direct checkout`,
+      note_attributes: noteAttributes.length ? noteAttributes : undefined,
       shipping_address: {
         first_name: firstName,
         last_name: lastName,
@@ -483,9 +638,9 @@ async function createPendingShopifyOrder({
       },
       shipping_lines: [
         {
-          title: "Delivery",
-          price: "0.00",
-          code: "delivery",
+          title: shipping.title,
+          price: Number(shipping.price).toFixed(2),
+          code: `delivery-${shipping.zone}`,
         },
       ],
       send_receipt: false,
@@ -509,7 +664,37 @@ async function createPendingShopifyOrder({
   return JSON.parse(text).order;
 }
 
-async function createBogOrderForShopifyOrder(orderId, order) {
+// Where the bank sends the buyer afterwards.
+//   cart    - posted by the storefront checkout form for a whole cart: back to the store, which
+//             empties the cart and shows the thanks (theme handles /cart?og_paid=1 and ?og_pay=fail)
+//   buy_now - same form, one product from a product page: the Shopify cart is left alone
+//   page    - this server's own checkout page (old product links): this server's result pages
+function bankRedirectUrls(source, orderName) {
+  const appUrl = requiredEnv("APP_URL");
+  const order = encodeURIComponent(orderName);
+  const ownFail = `${appUrl}/payment-failed?order=${order}`;
+
+  if (source === "cart") {
+    return {
+      success: `${STORE_URL}/cart?og_paid=1&order=${order}`,
+      fail: `${STORE_URL}/cart?og_pay=fail`,
+    };
+  }
+
+  if (source === "buy_now") {
+    return {
+      success: `${STORE_URL}/cart?og_paid=1&keep=1&order=${order}`,
+      fail: ownFail,
+    };
+  }
+
+  return {
+    success: `${appUrl}/payment-success?order=${order}`,
+    fail: ownFail,
+  };
+}
+
+async function createBogOrderForShopifyOrder(orderId, order, source = "page") {
   const tokenData = await getBogToken();
   const token = tokenData.access_token;
   const appUrl = requiredEnv("APP_URL");
@@ -543,10 +728,7 @@ async function createBogOrderForShopifyOrder(orderId, order) {
         },
       ],
     },
-    redirect_urls: {
-      success: `${appUrl}/payment-success?order=${encodeURIComponent(order.name)}`,
-      fail: `${appUrl}/payment-failed?order=${encodeURIComponent(order.name)}`,
-    },
+    redirect_urls: bankRedirectUrls(source, order.name),
     ttl: 30,
   };
 
@@ -680,11 +862,12 @@ app.get("/test-payment", async (req, res) => {
   }
 });
 
+// This server's own checkout page: old product links and single-line carts.
+// (The storefront's Custom Checkout form skips this page and POSTs straight to /checkout.)
 app.get("/checkout", (req, res) => {
-  const variantId = String(req.query.variant_id || "");
-  const quantity = Math.min(99, Math.max(1, Math.floor(Number(req.query.quantity) || 1)));
+  const items = parseItems(req.query);
 
-  if (!/^\d{1,20}$/.test(variantId)) {
+  if (!items.length) {
     return res.status(400).send(
       renderErrorPage(STORE_PAGE, {
         title: "პროდუქტი ვერ მოიძებნა",
@@ -693,33 +876,104 @@ app.get("/checkout", (req, res) => {
     );
   }
 
+  const single = items.length === 1;
+  const pieces = items.reduce((sum, item) => sum + item.quantity, 0);
+
   // Product info is only for display. The real amount comes from the Shopify order.
+  // A cart link carries no titles or prices, so the summary stays generic for it.
   res.send(
     renderCheckoutPage(STORE_PAGE, {
-      variantId,
-      quantity,
-      productTitle: String(req.query.product_title || "არჩეული პროდუქტი").slice(0, 200),
-      variantTitle: String(req.query.variant_title || "").replace(/^Default Title$/i, "").slice(0, 200),
-      price: Math.max(0, Number(req.query.price) || 0),
-      imageUrl: /^https:\/\//.test(String(req.query.image_url || "")) ? String(req.query.image_url) : "",
+      items,
+      quantity: single ? items[0].quantity : pieces,
+      productTitle: single
+        ? String(req.query.product_title || "არჩეული პროდუქტი").slice(0, 200)
+        : "თქვენი კალათა",
+      variantTitle: single
+        ? String(req.query.variant_title || "").replace(/^Default Title$/i, "").slice(0, 200)
+        : `${items.length} პროდუქტი`,
+      price: single ? Math.max(0, Number(req.query.price) || 0) : 0,
+      imageUrl:
+        single && /^https:\/\//.test(String(req.query.image_url || ""))
+          ? String(req.query.image_url)
+          : "",
+      shipping: STORE_SHIPPING,
     })
   );
 });
 
+// Each POST /checkout creates a Shopify order and a bank order, so it is rate limited per IP.
+// Generous on purpose: many mobile buyers share one address.
+const checkoutRate = new Map();
+
+function allowCheckoutRequest(ip) {
+  const now = Date.now();
+  const windowMs = 10 * 60 * 1000;
+  const maxRequests = 30;
+
+  for (const [key, times] of checkoutRate) {
+    if (!times.some((time) => now - time < windowMs)) checkoutRate.delete(key);
+  }
+
+  const fresh = (checkoutRate.get(ip) || []).filter((time) => now - time < windowMs);
+
+  if (fresh.length >= maxRequests) {
+    checkoutRate.set(ip, fresh);
+    return false;
+  }
+
+  fresh.push(now);
+  checkoutRate.set(ip, fresh);
+  return true;
+}
+
+// Creates the bank order for a pending Shopify order and sends the buyer to the bank page.
+async function sendToBank(res, numericOrderId, order, source) {
+  const bogOrder = await createBogOrderForShopifyOrder(numericOrderId, order, source);
+  const redirectUrl = bogOrder._links?.redirect?.href;
+
+  if (!redirectUrl) {
+    throw new Error(`BOG did not return redirect URL for ${order.name}`);
+  }
+
+  return res.redirect(302, redirectUrl);
+}
+
+function checkoutFailed(res, error) {
+  console.error("Custom checkout error:", error);
+
+  return res.status(500).send(
+    renderErrorPage(STORE_PAGE, {
+      title: "შეკვეთა ვერ შეიქმნა",
+      message: "ტექნიკური შეფერხების გამო შეკვეთა ვერ შეიქმნა. სცადეთ თავიდან ან დაგვიკავშირდით.",
+    })
+  );
+}
+
+// One order for the whole request: every cart line + the delivery fee for the city.
+// Sent by (a) this server's own page above, (b) the storefront's Custom Checkout form (v=1).
+// Nothing about money is taken from the request - Shopify prices the lines, shippingFor() the delivery.
 app.post("/checkout", async (req, res) => {
   try {
-    const {
-      variant_id,
-      quantity,
-      first_name,
-      last_name,
-      phone,
-      email,
-      city,
-      address1,
-    } = req.body;
+    const body = req.body || {};
+    const items = parseItems(body);
 
-    if (!variant_id || !first_name || !last_name || !phone || !city || !address1) {
+    const firstName = cleanText(body.first_name, 80);
+    const lastName = cleanText(body.last_name, 80);
+    const phone = cleanText(body.phone, 30);
+    const email = cleanText(body.email, 200);
+    const city = cleanText(body.city, 80);
+    const address1 = cleanText(body.address1, 200);
+
+    if (!items.length) {
+      return res.status(400).send(
+        renderErrorPage(STORE_PAGE, {
+          title: "პროდუქტი ვერ მოიძებნა",
+          message: "შეკვეთის მონაცემები არასწორია. დაბრუნდით მაღაზიაში და სცადეთ თავიდან.",
+        })
+      );
+    }
+
+    if (!firstName || !lastName || !phone || !city || !address1) {
       return res.status(400).send(
         renderErrorPage(STORE_PAGE, {
           title: "შეავსეთ ყველა ველი",
@@ -728,39 +982,127 @@ app.post("/checkout", async (req, res) => {
       );
     }
 
+    const ip = getRequestIp(req);
+
+    if (!allowCheckoutRequest(ip || "unknown")) {
+      console.warn("CHECKOUT REJECTED | rate limit | ip=", ip);
+      return res.status(429).send(
+        renderErrorPage(STORE_PAGE, {
+          title: "ძალიან ბევრი მცდელობა",
+          message: "სცადეთ რამდენიმე წუთში ან დაგვიკავშირდით და დაგეხმარებით.",
+        })
+      );
+    }
+
+    // v=1 marks the storefront's own checkout form.
+    const fromStore = String(body.v || "") === "1";
+    const source = fromStore ? (body.source === "buy_now" ? "buy_now" : "cart") : "page";
+    const shipping = shippingFor(city);
+
+    // Only pass a page address on to Meta if it really is a store page.
+    let pageUrl = "";
+    try {
+      const parsed = new URL(String(body.page_url || ""));
+      if (STORE_ALLOWED_ORIGINS.has(parsed.origin)) pageUrl = parsed.href.slice(0, 500);
+    } catch (error) {
+      pageUrl = "";
+    }
+
     const createdOrder = await createPendingShopifyOrder({
-      variantId: variant_id,
-      quantity,
-      firstName: first_name,
-      lastName: last_name,
+      items,
+      firstName,
+      lastName,
       phone,
       email,
       city,
       address1,
+      shipping,
+      attributes: {
+        og_source: source,
+        og_fbp: cleanText(body.fbp, 255),
+        og_fbc: cleanText(body.fbc, 255),
+        og_url: pageUrl,
+      },
     });
 
     const numericOrderId = createdOrder.id;
     const order = await getShopifyOrder(numericOrderId);
-    const bogOrder = await createBogOrderForShopifyOrder(numericOrderId, order);
-    const redirectUrl = bogOrder._links?.redirect?.href;
+    const total = orderAmount(order);
 
-    if (!redirectUrl) {
-      return res.status(500).json({
-        ok: false,
-        error: "BOG did not return redirect URL",
-        bogOrder,
-      });
+    rememberClientInfo(numericOrderId, {
+      ip,
+      userAgent: String(req.headers["user-agent"] || ""),
+    });
+
+    console.log(
+      `CHECKOUT | ${order.name} | ${source} | lines=${items.length} | ${shipping.zone} +${shipping.price} | total=${total} GEL`
+    );
+
+    // The buyer was shown client_total. If Shopify's total is different (price changed since the
+    // cart was loaded, delivery fee set differently in the theme, edited link), nobody is sent to
+    // the bank silently: the real amount is shown first and the buyer confirms it.
+    const clientTotal = Number(body.client_total);
+
+    if (
+      body.client_total !== undefined &&
+      body.client_total !== "" &&
+      Number.isFinite(clientTotal) &&
+      Math.abs(clientTotal - total) > 0.01
+    ) {
+      console.warn(
+        `CHECKOUT AMOUNT DIFFERS | ${order.name} | shown=${clientTotal} | shopify=${total} | asking the buyer to confirm`
+      );
+
+      return res.send(
+        renderConfirmAmountPage(STORE_PAGE, {
+          orderId: String(numericOrderId),
+          orderName: order.name,
+          source,
+          signature: signOrder(numericOrderId, source),
+          lines: (order.lineItems?.nodes || []).map((line) => ({
+            title: line.title,
+            quantity: line.quantity,
+            price: Number(line.originalUnitPriceSet?.shopMoney?.amount || 0),
+          })),
+          shippingTitle: shipping.title,
+          shippingPrice: Number(order.totalShippingPriceSet?.shopMoney?.amount || 0),
+          total,
+          shownTotal: clientTotal,
+        })
+      );
     }
 
-    return res.redirect(302, redirectUrl);
+    return await sendToBank(res, numericOrderId, order, source);
   } catch (error) {
-    console.error("Custom checkout error:", error);
-    return res.status(500).send(
-      renderErrorPage(STORE_PAGE, {
-        title: "შეკვეთა ვერ შეიქმნა",
-        message: "ტექნიკური შეფერხების გამო შეკვეთა ვერ შეიქმნა. სცადეთ თავიდან ან დაგვიკავშირდით.",
-      })
-    );
+    return checkoutFailed(res, error);
+  }
+});
+
+// "გადახდა" on the amount-confirmation page: pay the pending order that POST /checkout created.
+app.post("/checkout/pay", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const orderId = String(body.order || "");
+    const source = ["cart", "buy_now", "page"].includes(body.source) ? body.source : "page";
+
+    if (!/^\d{1,20}$/.test(orderId) || !validOrderSignature(orderId, source, body.signature)) {
+      return res.status(400).send(
+        renderErrorPage(STORE_PAGE, {
+          title: "შეკვეთა ვერ მოიძებნა",
+          message: "ბმული არასწორია ან ვადაგასულია. დაბრუნდით მაღაზიაში და სცადეთ თავიდან.",
+        })
+      );
+    }
+
+    const order = await getShopifyOrder(orderId);
+
+    if (order.displayFinancialStatus === "PAID") {
+      return res.redirect(302, bankRedirectUrls(source, order.name).success);
+    }
+
+    return await sendToBank(res, orderId, order, source);
+  } catch (error) {
+    return checkoutFailed(res, error);
   }
 });
 
@@ -1084,6 +1426,12 @@ app.post("/api/bog/callback", async (req, res) => {
       );
     }
 
+    // What was bought and the browser ids saved with the order at checkout (all optional).
+    const lines = (shopifyOrder.lineItems?.nodes || []).filter(
+      (line) => line.variant?.legacyResourceId
+    );
+    const clientInfo = orderClientInfo.get(String(numericOrderId)) || {};
+
     await sendMetaPurchase({
       shopifyOrderId: numericOrderId,
       value,
@@ -1091,7 +1439,21 @@ app.post("/api/bog/callback", async (req, res) => {
       email: orderEmail,
       phone: orderPhone,
       paymentMethod: "bog",
+      contentName: lines.map((line) => line.title).join(", "),
+      contentIds: lines.map((line) => line.variant.legacyResourceId),
+      contents: lines.map((line) => ({
+        id: line.variant.legacyResourceId,
+        quantity: line.quantity,
+        item_price: Number(line.originalUnitPriceSet?.shopMoney?.amount || 0),
+      })),
+      eventSourceUrl: orderAttribute(shopifyOrder, "og_url") || STORE_URL,
+      fbp: orderAttribute(shopifyOrder, "og_fbp"),
+      fbc: orderAttribute(shopifyOrder, "og_fbc"),
+      clientIpAddress: clientInfo.ip || "",
+      clientUserAgent: clientInfo.userAgent || "",
     });
+
+    orderClientInfo.delete(String(numericOrderId));
 
     return res.sendStatus(200);
   } catch (error) {
