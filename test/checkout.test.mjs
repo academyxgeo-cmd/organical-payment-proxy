@@ -191,7 +191,7 @@ await test("storefront post: whole cart in ONE order, region fee, back to the st
   const res = await post("/checkout", {
     ...buyer, v: "1", source: "cart", items: "44208420847734:2,44207858778230:1", city: "ბათუმი",
     client_subtotal: "197.98", client_delivery: "9.00", client_total: "206.98",
-    fbp: "fb.1.123", fbc: "", event_id: "x", page_url: "https://organical.ge/cart",
+    fbp: "fb.1.1700000000000.123", fbc: "", event_id: "x", page_url: "https://organical.ge/cart",
   });
   assert.equal(res.status, 302);
   const order = lastOrder();
@@ -265,7 +265,7 @@ await test("missing fields / unknown product / bad items never reach the bank", 
 await test("bank callback: paid, marked once, Meta gets lines + browser ids", async () => {
   await post("/checkout", {
     ...buyer, v: "1", source: "cart", items: "44208420847734:2,44207858778230:1", city: "თბილისი",
-    client_total: "204.98", fbp: "fb.1.777", page_url: "https://organical.ge/cart",
+    client_total: "204.98", fbp: "fb.1.1700000000000.777", page_url: "https://organical.ge/cart",
   }, { "User-Agent": "TestBrowser/1.0" });
   const order = lastOrder();
   const [bogId] = lastBog();
@@ -286,7 +286,7 @@ await test("bank callback: paid, marked once, Meta gets lines + browser ids", as
   assert.equal(event.custom_data.value, 204.98);
   assert.deepEqual(event.custom_data.content_ids, ["44208420847734", "44207858778230"]);
   assert.deepEqual(event.custom_data.contents[0], { id: "44208420847734", quantity: 2, item_price: 69.99 });
-  assert.equal(event.user_data.fbp, "fb.1.777");
+  assert.equal(event.user_data.fbp, "fb.1.1700000000000.777");
   assert.equal(event.user_data.client_user_agent, "TestBrowser/1.0");
   assert.equal(event.event_source_url, "https://organical.ge/cart");
 
@@ -347,6 +347,132 @@ await test("order details unavailable: the payment and the paid mark still go th
   } finally {
     db.failExtras = false;
   }
+});
+
+// ---- Meta matching (v1.1.2) --------------------------------------------------
+const { createHash } = await import("node:crypto");
+const sha = (text) => createHash("sha256").update(text).digest("hex");
+const storeHeaders = { Origin: "https://organical.ge", "User-Agent": "TestBrowser/1.0" };
+const postJson = (path, body, headers = storeHeaders) =>
+  realFetch(BASE + path, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
+
+await test("card Purchase carries name, city, country, visitor ids and browser details", async () => {
+  const res = await post(
+    "/checkout",
+    {
+      ...buyer, v: "1", source: "cart", items: "44207858778230:1,49519546400886:2", city: "ქ. ბათუმი", client_total: "201.00",
+      fbp: "fb.1.1700000000000.1234567890", fbc: "fb.1.1700000000001.IwAR0_Click-Id", external_id: "visitor-abc.123",
+      page_url: "https://organical.ge/products/collagen",
+    },
+    { "User-Agent": "TestBrowser/1.0" }
+  );
+  assert.equal(res.status, 302);
+  const order = lastOrder();
+  const [bogId] = lastBog();
+  await realFetch(BASE + "/api/bog/callback", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ body: { order_id: bogId } }) });
+  assert.equal(order.paid, true);
+
+  const event = db.meta.at(-1).data[0];
+  const user = event.user_data;
+  assert.equal(event.event_name, "Purchase");
+  assert.deepEqual(user.ph, [sha("995555123456")]);
+  assert.deepEqual(user.fn, [sha("ტესტი"), sha("testi")]);
+  assert.deepEqual(user.ln, [sha("ტესტაძე"), sha("testadze")]);
+  assert.deepEqual(user.ct, [sha("ბათუმი"), sha("batumi")]);
+  assert.deepEqual(user.country, [sha("ge")]);
+  assert.deepEqual(user.external_id, [sha("visitor-abc.123"), sha("ph_995555123456")]);
+  assert.equal(user.fbp, "fb.1.1700000000000.1234567890");
+  assert.equal(user.fbc, "fb.1.1700000000001.IwAR0_Click-Id");
+  assert.equal(user.client_user_agent, "TestBrowser/1.0");
+  assert.ok(user.client_ip_address);
+  // money: plain number + 3-letter code, every line with its price
+  assert.equal(event.custom_data.value, 201);
+  assert.equal(event.custom_data.currency, "GEL");
+  assert.equal(event.custom_data.num_items, 3);
+  assert.deepEqual(event.custom_data.contents, [
+    { id: "44207858778230", quantity: 1, item_price: 58 },
+    { id: "49519546400886", quantity: 2, item_price: 67 },
+  ]);
+  assert.equal(event.event_source_url, "https://organical.ge/products/collagen");
+});
+
+await test("browser ids: taken from the site cookies when the form has none; broken ones are dropped", async () => {
+  await post(
+    "/checkout",
+    { ...buyer, v: "1", source: "cart", items: "44207858778230:1", city: "თბილისი", client_total: "65.00", fbc: "<script>" },
+    { Cookie: "a=1; _fbp=fb.1.1700000000002.555; _fbc=fb.1.1700000000003.CookieClick" }
+  );
+  const attrs = Object.fromEntries(lastOrder().attributes.map((a) => [a.key, a.value]));
+  assert.equal(attrs.og_fbp, "fb.1.1700000000002.555");
+  assert.equal(attrs.og_fbc, "fb.1.1700000000003.CookieClick");
+
+  await post("/checkout", { ...buyer, v: "1", source: "cart", items: "44207858778230:1", city: "სხვა ქალაქი / სოფელი", client_total: "67.00", fbp: "not-an-id" });
+  const order = lastOrder();
+  assert.equal(order.attributes.some((a) => a.key === "og_fbp"), false);
+  const [bogId] = lastBog();
+  await realFetch(BASE + "/api/bog/callback", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ body: { order_id: bogId } }) });
+  const user = db.meta.at(-1).data[0].user_data;
+  assert.equal(user.fbp, undefined);
+  assert.equal(user.ct, undefined); // "other city / village" is not a city name
+});
+
+await test("courier order Purchase from the storefront: full matching data, clean money fields", async () => {
+  const before = db.meta.length;
+  const body = {
+    event_id: "organical_purchase_t1_" + Date.now(), value: "125.00", payment_method: "ნაღდი ანგარიშსწორება",
+    phone: "555 12 34 56", first_name: "ნინო", last_name: "ბერიძე", city: "თბილისი", external_id: "visitor-1",
+    fbp: "fb.1.1700000000000.42", fbc: "fb.1.1700000000000.Click", content_name: "Collagen",
+    content_ids: ["44207858778230"], contents: [{ id: "44207858778230", quantity: 2, item_price: "59" }],
+    event_source_url: "https://organical.ge/cart",
+  };
+  const res = await postJson("/api/meta/purchase", body);
+  assert.equal(res.status, 200);
+  assert.equal(db.meta.length, before + 1);
+  const event = db.meta.at(-1).data[0];
+  assert.equal(event.event_name, "Purchase");
+  assert.strictEqual(event.custom_data.value, 125);
+  assert.equal(event.custom_data.currency, "GEL");
+  assert.deepEqual(event.custom_data.contents, [{ id: "44207858778230", quantity: 2, item_price: 59 }]);
+  assert.deepEqual(event.user_data.ph, [sha("995555123456")]);
+  assert.deepEqual(event.user_data.fn, [sha("ნინო"), sha("nino")]);
+  assert.deepEqual(event.user_data.ct, [sha("თბილისი"), sha("tbilisi")]);
+  assert.equal(event.user_data.fbc, "fb.1.1700000000000.Click");
+  assert.equal(event.user_data.client_user_agent, "TestBrowser/1.0");
+
+  // the same order is never counted twice, and other sites cannot post
+  assert.equal((await (await postJson("/api/meta/purchase", body)).json()).duplicate, true);
+  assert.equal(db.meta.length, before + 1);
+  assert.equal((await postJson("/api/meta/purchase", { ...body, event_id: "organical_purchase_t2" }, { Origin: "https://evil.example" })).status, 403);
+});
+
+await test("InitiateCheckout from the storefront; nothing else is accepted on that address", async () => {
+  const before = db.meta.length;
+  const id = "organical_ic_" + Date.now();
+  const res = await postJson("/api/meta/event", {
+    event_name: "InitiateCheckout", event_id: id, value: 58, external_id: "visitor-1", fbp: "fb.1.1700000000000.42",
+    content_ids: ["44207858778230"], contents: [{ id: "44207858778230", quantity: 1, item_price: 58 }],
+    event_source_url: "https://organical.ge/products/collagen",
+  });
+  assert.equal(res.status, 200);
+  const event = db.meta.at(-1).data[0];
+  assert.equal(event.event_name, "InitiateCheckout");
+  assert.equal(event.event_id, id);
+  assert.equal(event.custom_data.value, 58);
+  assert.equal(event.custom_data.payment_method, undefined);
+  assert.deepEqual(event.user_data.external_id, [sha("visitor-1")]);
+  assert.equal(event.user_data.country, undefined);
+
+  // without a price the event still goes, just with no money fields
+  await postJson("/api/meta/event", { event_name: "InitiateCheckout", event_id: id + "_b" });
+  assert.equal(db.meta.at(-1).data[0].custom_data.value, undefined);
+  assert.equal(db.meta.at(-1).data[0].custom_data.currency, undefined);
+
+  const sent = db.meta.length;
+  assert.equal(sent, before + 2);
+  assert.equal((await postJson("/api/meta/event", { event_name: "Purchase", event_id: id + "_c", value: 999 })).status, 400);
+  assert.equal((await postJson("/api/meta/event", { event_name: "InitiateCheckout", event_id: "other_" + id })).status, 400);
+  assert.equal((await postJson("/api/meta/event", { event_name: "InitiateCheckout", event_id: id + "_d" }, { Origin: "https://evil.example" })).status, 403);
+  assert.equal(db.meta.length, sent);
 });
 
 await test("a forged callback for an unknown bank order does nothing", async () => {
