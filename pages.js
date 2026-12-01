@@ -360,7 +360,7 @@ export function renderCheckoutPage(store, { items, quantity, productTitle, varia
   var feeHint = feeEl.textContent;
   var clientTotal = document.getElementById("client-total");
   function gel(n) { return n.toFixed(2) + "₾"; }
-  function isTbilisi(v) { return /^(თბილის|tbilis|тбилис|tiflis)/.test(String(v).trim().toLowerCase()); }
+  function isTbilisi(v) { return /^(?:(?:ქ|q|г)(?:\\.\\s*|\\s+)|(?:ქალაქი|город|city(?:\\s+of)?)\\s+)?(?:თბილის|tbilis|тбилис|tiflis)/.test(String(v).trim().toLowerCase()); }
   function showTotal(amount, final) {
     document.querySelectorAll("[data-total]").forEach(function (n) { n.textContent = amount == null ? "—" : gel(amount); });
     clientTotal.value = final && amount != null ? amount.toFixed(2) : "";

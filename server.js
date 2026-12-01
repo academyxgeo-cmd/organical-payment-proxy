@@ -146,8 +146,13 @@ const SHIPPING_OTHER = envMoney("SHIPPING_OTHER", 9);
 const STORE_SHIPPING = { tbilisi: SHIPPING_TBILISI, other: SHIPPING_OTHER };
 
 // The same test runs in the browser on the checkout page (pages.js) - keep them equal.
+// Accepts an optional "city" prefix as people write it: "ქ. თბილისი", "ქალაქი თბილისი",
+// "q. Tbilisi", "г. Тбилиси", "city of Tbilisi".
+const TBILISI_RE =
+  /^(?:(?:ქ|q|г)(?:\.\s*|\s+)|(?:ქალაქი|город|city(?:\s+of)?)\s+)?(?:თბილის|tbilis|тбилис|tiflis)/;
+
 function isTbilisi(city = "") {
-  return /^(თბილის|tbilis|тбилис|tiflis)/.test(String(city).trim().toLowerCase());
+  return TBILISI_RE.test(String(city).trim().toLowerCase());
 }
 
 function shippingFor(city) {

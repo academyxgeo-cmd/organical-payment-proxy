@@ -236,7 +236,12 @@ await test("buy_now: one product from a product page keeps the cart", async () =
 });
 
 await test("city spelling: Tbilisi variants get the Tbilisi fee", async () => {
-  for (const [city, fee] of [["Tbilisi", 7], [" თბილისი, საბურთალო", 7], ["ქუთაისი", 9], ["Batumi", 9]]) {
+  for (const [city, fee] of [
+    ["Tbilisi", 7], [" თბილისი, საბურთალო", 7], ["ქუთაისი", 9], ["Batumi", 9],
+    ["ქ. თბილისი", 7], ["ქ.თბილისი", 7], ["ქ თბილისი", 7], ["ქალაქი თბილისი", 7],
+    ["q. Tbilisi", 7], ["г. Тбилиси", 7], ["City of Tbilisi", 7],
+    ["ქ. ქუთაისი", 9], ["ქობულეთი", 9], ["ქალაქი ბათუმი", 9],
+  ]) {
     await post("/checkout", { ...buyer, variant_id: "44207858778230", quantity: "1", city });
     assert.equal(lastOrder().shipping, fee, city);
   }
