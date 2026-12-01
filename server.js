@@ -486,39 +486,10 @@ async function getShopifyOrder(orderId) {
           name
           email
           phone
-          tags
           shippingAddress {
             phone
           }
           displayFinancialStatus
-          customAttributes {
-            key
-            value
-          }
-          currentSubtotalPriceSet {
-            shopMoney {
-              amount
-            }
-          }
-          totalShippingPriceSet {
-            shopMoney {
-              amount
-            }
-          }
-          lineItems(first: 50) {
-            nodes {
-              title
-              quantity
-              variant {
-                legacyResourceId
-              }
-              originalUnitPriceSet {
-                shopMoney {
-                  amount
-                }
-              }
-            }
-          }
           totalOutstandingSet {
             shopMoney {
               amount
@@ -541,6 +512,51 @@ async function getShopifyOrder(orderId) {
   if (!data.node) throw new Error("Shopify order not found");
 
   return data.node;
+}
+
+// Nice-to-have order details: what was bought and the values saved at checkout. Used for the
+// amount-confirmation page and for Meta. NOT part of the payment path: getShopifyOrder() above keeps
+// exactly the fields that are known to work with this app's access (orders only, no read_products),
+// and anything that fails here returns {} instead of stopping a payment.
+// Do not ask for lineItems.variant / product here - that needs the read_products scope.
+async function getShopifyOrderExtras(orderId) {
+  const query = `
+    query GetOrderExtras($id: ID!) {
+      node(id: $id) {
+        ... on Order {
+          customAttributes {
+            key
+            value
+          }
+          totalShippingPriceSet {
+            shopMoney {
+              amount
+            }
+          }
+          lineItems(first: 50) {
+            nodes {
+              title
+              quantity
+              originalUnitPriceSet {
+                shopMoney {
+                  amount
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  `;
+
+  try {
+    const data = await shopifyGraphQL(query, { id: `gid://shopify/Order/${orderId}` });
+
+    return data.node || {};
+  } catch (error) {
+    console.error("Order extras unavailable (payment continues):", error.message);
+    return {};
+  }
 }
 
 async function markShopifyOrderAsPaid(shopifyOrderGid) {
@@ -1024,6 +1040,7 @@ app.post("/checkout", async (req, res) => {
       shipping,
       attributes: {
         og_source: source,
+        og_items: items.map((item) => `${item.variantId}:${item.quantity}`).join(","),
         og_fbp: cleanText(body.fbp, 255),
         og_fbc: cleanText(body.fbc, 255),
         og_url: pageUrl,
@@ -1058,19 +1075,21 @@ app.post("/checkout", async (req, res) => {
         `CHECKOUT AMOUNT DIFFERS | ${order.name} | shown=${clientTotal} | shopify=${total} | asking the buyer to confirm`
       );
 
+      const extras = await getShopifyOrderExtras(numericOrderId);
+
       return res.send(
         renderConfirmAmountPage(STORE_PAGE, {
           orderId: String(numericOrderId),
           orderName: order.name,
           source,
           signature: signOrder(numericOrderId, source),
-          lines: (order.lineItems?.nodes || []).map((line) => ({
+          lines: (extras.lineItems?.nodes || []).map((line) => ({
             title: line.title,
             quantity: line.quantity,
             price: Number(line.originalUnitPriceSet?.shopMoney?.amount || 0),
           })),
           shippingTitle: shipping.title,
-          shippingPrice: Number(order.totalShippingPriceSet?.shopMoney?.amount || 0),
+          shippingPrice: shipping.price,
           total,
           shownTotal: clientTotal,
         })
@@ -1431,10 +1450,12 @@ app.post("/api/bog/callback", async (req, res) => {
       );
     }
 
-    // What was bought and the browser ids saved with the order at checkout (all optional).
-    const lines = (shopifyOrder.lineItems?.nodes || []).filter(
-      (line) => line.variant?.legacyResourceId
-    );
+    // What was bought and the browser ids saved with the order at checkout. All optional:
+    // an order from before v1.1 (or a failed lookup) just sends the plain Purchase as before.
+    const extras = await getShopifyOrderExtras(numericOrderId);
+    const boughtItems = parseItems({ items: orderAttribute(extras, "og_items") });
+    const orderLines = extras.lineItems?.nodes || [];
+    const sameOrder = orderLines.length === boughtItems.length;
     const clientInfo = orderClientInfo.get(String(numericOrderId)) || {};
 
     await sendMetaPurchase({
@@ -1444,16 +1465,18 @@ app.post("/api/bog/callback", async (req, res) => {
       email: orderEmail,
       phone: orderPhone,
       paymentMethod: "bog",
-      contentName: lines.map((line) => line.title).join(", "),
-      contentIds: lines.map((line) => line.variant.legacyResourceId),
-      contents: lines.map((line) => ({
-        id: line.variant.legacyResourceId,
-        quantity: line.quantity,
-        item_price: Number(line.originalUnitPriceSet?.shopMoney?.amount || 0),
+      contentName: orderLines.map((line) => line.title).join(", "),
+      contentIds: boughtItems.map((item) => item.variantId),
+      contents: boughtItems.map((item, index) => ({
+        id: item.variantId,
+        quantity: item.quantity,
+        item_price: sameOrder
+          ? Number(orderLines[index].originalUnitPriceSet?.shopMoney?.amount || 0)
+          : 0,
       })),
-      eventSourceUrl: orderAttribute(shopifyOrder, "og_url") || STORE_URL,
-      fbp: orderAttribute(shopifyOrder, "og_fbp"),
-      fbc: orderAttribute(shopifyOrder, "og_fbc"),
+      eventSourceUrl: orderAttribute(extras, "og_url") || STORE_URL,
+      fbp: orderAttribute(extras, "og_fbp"),
+      fbc: orderAttribute(extras, "og_fbc"),
       clientIpAddress: clientInfo.ip || "",
       clientUserAgent: clientInfo.userAgent || "",
     });
