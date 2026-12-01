@@ -24,6 +24,26 @@ organical.ge cart / product page
 
 `npm test` runs the whole flow offline (Shopify, the bank and Meta are faked — nothing real is created).
 
+## Meta Conversions API (v1.1.2)
+
+Every order has to reach Meta as ONE server-side `Purchase`, with as much (hashed) buyer data as possible —
+that is what Meta's "Event Match Quality" score measures.
+
+| Order | Who sends `Purchase` | When |
+|---|---|---|
+| Card (BOG) | this server, from `/api/bog/callback` | after the bank confirms the payment |
+| Courier / pay on delivery | storefront theme → `POST /api/meta/purchase` (theme: `snippets/og-meta.liquid`) | after Shopify confirms the order form was sent |
+
+- `POST /api/meta/purchase` — `event_id` (`organical_purchase_…`), `value`, `payment_method`, plus `phone`, `first_name`,
+  `last_name`, `city`, `external_id`, `fbp`, `fbc`, `content_ids`, `contents`, `event_source_url`.
+- `POST /api/meta/event` — `event_name: "InitiateCheckout"`, `event_id` (`organical_ic_…`), optional `value`, contents, `fbp`, `fbc`,
+  `external_id`. Sent by the theme when the checkout form opens.
+- `user_data` sent to Meta: `ph`, `em` (if given), `fn`, `ln`, `ct` (Georgian + Latin spelling), `country` (ge), `external_id`,
+  `fbp`, `fbc`, `client_ip_address`, `client_user_agent`. Names, phone, city are SHA-256 hashed; nothing personal is logged.
+- `fbp` / `fbc` come from the form, or from the `_fbp` / `_fbc` cookies of organical.ge when the form has none.
+- Money: `value` is a number with 2 decimals, `currency` is always `GEL`; `contents[].item_price` is left out when unknown.
+- Both addresses accept requests from the store's own pages only (Origin / Referer) and are rate limited.
+
 ## Environment variables
 
 See [deploy/env.example](deploy/env.example). Required:

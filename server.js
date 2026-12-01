@@ -259,7 +259,69 @@ function normalizeMetaPhone(phone = "") {
   return normalizeGeorgianPhone(phone).replace(/\D/g, "");
 }
 
-async function sendMetaPurchase({
+// Meta wants names and cities lowercase, without spaces or punctuation.
+function normalizeMetaName(value = "") {
+  return String(value)
+    .normalize("NFC")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]/gu, "")
+    .slice(0, 100);
+}
+
+const GEORGIAN_TO_LATIN = {
+  ა: "a", ბ: "b", გ: "g", დ: "d", ე: "e", ვ: "v", ზ: "z", თ: "t", ი: "i", კ: "k", ლ: "l",
+  მ: "m", ნ: "n", ო: "o", პ: "p", ჟ: "zh", რ: "r", ს: "s", ტ: "t", უ: "u", ფ: "p", ქ: "k",
+  ღ: "gh", ყ: "q", შ: "sh", ჩ: "ch", ც: "ts", ძ: "dz", წ: "ts", ჭ: "ch", ხ: "kh", ჯ: "j", ჰ: "h",
+};
+
+function georgianToLatin(text = "") {
+  return String(text).replace(/[ა-ჰ]/g, (letter) => GEORGIAN_TO_LATIN[letter] || "");
+}
+
+// A Georgian name or city can be stored at Meta in Georgian or in Latin letters,
+// so both spellings are sent (Meta accepts several hashes per field).
+function metaNameHashes(value = "") {
+  const name = normalizeMetaName(value);
+  if (!name) return [];
+
+  return [...new Set([name, georgianToLatin(name)])].filter(Boolean).map((text) => sha256(text));
+}
+
+// "ქ. ბათუმი" -> "ბათუმი". "სხვა ქალაქი / სოფელი" is not a city name and is left out.
+function metaCityHashes(city = "") {
+  const text = String(city).normalize("NFC").trim();
+  if (!text || /სხვა|სოფელი/.test(text)) return [];
+
+  return metaNameHashes(text.replace(/^(ქალაქი|ქ)[.\s]+/, ""));
+}
+
+// _fbp / _fbc are set for the whole organical.ge site, so the browser also sends them to
+// this server. Used when the storefront form did not pass them.
+function cookieValue(req, name) {
+  const header = String(req.headers.cookie || "");
+  for (const part of header.split(";")) {
+    const index = part.indexOf("=");
+    if (index > 0 && part.slice(0, index).trim() === name) {
+      try {
+        return decodeURIComponent(part.slice(index + 1).trim()).slice(0, 255);
+      } catch (error) {
+        return "";
+      }
+    }
+  }
+  return "";
+}
+
+// Meta click / browser ids have a fixed shape. Anything else is dropped instead of being sent.
+function cleanFbId(value = "") {
+  const text = String(value || "").trim();
+  return /^fb\.\d\.\d+\.[^\s<>"'\\]{1,470}$/.test(text) ? text : "";
+}
+
+const META_EVENT_NAMES = new Set(["Purchase", "InitiateCheckout"]);
+
+async function sendMetaEvent({
+  eventName = "Purchase",
   shopifyOrderId = "",
   eventId = "",
   value,
@@ -273,10 +335,19 @@ async function sendMetaPurchase({
   eventSourceUrl = STORE_URL,
   fbp = "",
   fbc = "",
+  firstName = "",
+  lastName = "",
+  city = "",
+  externalId = "",
   clientIpAddress = "",
   clientUserAgent = "",
   testMode = false,
 }) {
+  if (!META_EVENT_NAMES.has(eventName)) {
+    throw new Error(`Unsupported Meta event: ${eventName}`);
+  }
+
+  const isPurchase = eventName === "Purchase";
   const pixelId = requiredEnv("META_PIXEL_ID");
   const accessToken = requiredEnv("META_ACCESS_TOKEN");
   const graphVersion = process.env.META_GRAPH_VERSION || "v26.0";
@@ -294,25 +365,54 @@ async function sendMetaPurchase({
     userData.ph = [sha256(normalizedPhone)];
   }
 
-  if (fbp) userData.fbp = String(fbp).slice(0, 255);
-  if (fbc) userData.fbc = String(fbc).slice(0, 255);
+  const cleanFbp = cleanFbId(fbp);
+  const cleanFbc = cleanFbId(fbc);
+  if (cleanFbp) userData.fbp = cleanFbp;
+  if (cleanFbc) userData.fbc = cleanFbc;
+
+  // More ways for Meta to find the buyer (all hashed): name, city, country, own visitor id.
+  const firstNameHashes = metaNameHashes(firstName);
+  const lastNameHashes = metaNameHashes(lastName);
+  const cityHashes = metaCityHashes(city);
+  if (firstNameHashes.length) userData.fn = firstNameHashes;
+  if (lastNameHashes.length) userData.ln = lastNameHashes;
+  if (cityHashes.length) userData.ct = cityHashes;
+  // The shop sells in Georgia only.
+  if (isPurchase) userData.country = [sha256("ge")];
+
+  const externalIds = [
+    String(externalId || "").trim().slice(0, 200),
+    // The phone is the one id a returning buyer keeps on every device.
+    isPurchase && normalizedPhone ? `ph_${normalizedPhone}` : "",
+  ].filter(Boolean);
+  if (externalIds.length) userData.external_id = externalIds.map((id) => sha256(id));
+
   if (clientIpAddress) userData.client_ip_address = String(clientIpAddress).slice(0, 100);
   if (clientUserAgent) userData.client_user_agent = String(clientUserAgent).slice(0, 1000);
 
-  const cleanValue = Number(value);
-  if (!Number.isFinite(cleanValue) || cleanValue <= 0) {
+  // Money is always sent as a plain number with 2 decimals and a 3-letter currency code.
+  const cleanValue = Math.round(Number(value) * 100) / 100;
+  const hasValue = Number.isFinite(cleanValue) && cleanValue > 0;
+  if (isPurchase && !hasValue) {
     throw new Error(`Invalid Meta Purchase value: ${value}`);
   }
+
+  const cleanCurrency = /^[A-Za-z]{3}$/.test(String(currency)) ? String(currency).toUpperCase() : "GEL";
 
   const finalEventId =
     eventId ||
     (shopifyOrderId ? `purchase_${shopifyOrderId}` : `purchase_${crypto.randomUUID()}`);
 
-  const customData = {
-    currency,
-    value: cleanValue,
-    payment_method: paymentMethod,
-  };
+  const customData = {};
+
+  if (hasValue) {
+    customData.currency = cleanCurrency;
+    customData.value = cleanValue;
+  }
+
+  if (isPurchase) {
+    customData.payment_method = paymentMethod;
+  }
 
   if (shopifyOrderId) {
     customData.order_id = String(shopifyOrderId);
@@ -330,17 +430,32 @@ async function sendMetaPurchase({
   }
 
   if (Array.isArray(contents) && contents.length) {
-    customData.contents = contents.slice(0, 20).map((item) => ({
-      id: String(item?.id || "").slice(0, 128),
-      quantity: Math.max(1, Number(item?.quantity || 1)),
-      item_price: Math.max(0, Number(item?.item_price || 0)),
-    }));
+    customData.contents = contents
+      .slice(0, 20)
+      .filter((item) => item && String(item.id || "").trim())
+      .map((item) => {
+        const line = {
+          id: String(item.id).slice(0, 128),
+          quantity: Math.max(1, Math.round(Number(item.quantity) || 1)),
+        };
+        const price = Math.round(Number(item.item_price) * 100) / 100;
+        // A price of 0 is "unknown", not "free": leave it out instead of sending a wrong number.
+        if (Number.isFinite(price) && price > 0) line.item_price = price;
+        return line;
+      });
+
+    if (customData.contents.length) {
+      customData.num_items = customData.contents.reduce((sum, line) => sum + line.quantity, 0);
+      customData.content_type = "product";
+    } else {
+      delete customData.contents;
+    }
   }
 
   const payload = {
     data: [
       {
-        event_name: "Purchase",
+        event_name: eventName,
         event_time: Math.floor(Date.now() / 1000),
         event_id: finalEventId,
         action_source: "website",
@@ -376,12 +491,17 @@ async function sendMetaPurchase({
     throw new Error(`Meta CAPI failed: ${responseText}`);
   }
 
+  // Which matching fields went out (names only, never the values).
   console.log(
-    `META PURCHASE SENT | event_id=${finalEventId} | ${cleanValue} ${currency} | ${paymentMethod} | ${payload.test_event_code ? "TEST EVENTS ONLY" : "LIVE"}`
+    `META ${eventName.toUpperCase()} SENT | event_id=${finalEventId} | ${hasValue ? cleanValue : "-"} ${cleanCurrency} | ${isPurchase ? paymentMethod : "-"} | keys=${Object.keys(userData).join(",")} | ${payload.test_event_code ? "TEST EVENTS ONLY" : "LIVE"}`
   );
   console.log("META CAPI RESPONSE:", responseText);
 
   return JSON.parse(responseText);
+}
+
+function sendMetaPurchase(details) {
+  return sendMetaEvent({ ...details, eventName: "Purchase" });
 }
 
 async function getBogToken() {
@@ -590,6 +710,38 @@ async function markShopifyOrderAsPaid(shopifyOrderGid) {
 }
 
 // Amount still to be paid for an order (GEL), as Shopify reports it.
+// Buyer name and city for Meta matching, used when the server was restarted between the checkout
+// and the bank's answer (the copy in memory is gone). Optional like the extras above.
+async function getShopifyOrderPerson(orderId) {
+  const query = `
+    query GetOrderPerson($id: ID!) {
+      node(id: $id) {
+        ... on Order {
+          shippingAddress {
+            firstName
+            lastName
+            city
+          }
+        }
+      }
+    }
+  `;
+
+  try {
+    const data = await shopifyGraphQL(query, { id: `gid://shopify/Order/${orderId}` });
+    const address = data.node?.shippingAddress || {};
+
+    return {
+      firstName: address.firstName || "",
+      lastName: address.lastName || "",
+      city: address.city || "",
+    };
+  } catch (error) {
+    console.error("Order buyer details unavailable (Meta event still sent):", error.message);
+    return {};
+  }
+}
+
 function orderAmount(order) {
   const outstanding = Number(order.totalOutstandingSet?.shopMoney?.amount || 0);
 
@@ -1041,8 +1193,9 @@ app.post("/checkout", async (req, res) => {
       attributes: {
         og_source: source,
         og_items: items.map((item) => `${item.variantId}:${item.quantity}`).join(","),
-        og_fbp: cleanText(body.fbp, 255),
-        og_fbc: cleanText(body.fbc, 255),
+        og_fbp: cleanFbId(body.fbp) || cleanFbId(cookieValue(req, "_fbp")),
+        og_fbc: cleanFbId(body.fbc) || cleanFbId(cookieValue(req, "_fbc")),
+        og_xid: cleanText(body.external_id, 100).replace(/[^\w.-]/g, ""),
         og_url: pageUrl,
       },
     });
@@ -1054,6 +1207,9 @@ app.post("/checkout", async (req, res) => {
     rememberClientInfo(numericOrderId, {
       ip,
       userAgent: String(req.headers["user-agent"] || ""),
+      firstName,
+      lastName,
+      city,
     });
 
     console.log(
@@ -1140,10 +1296,9 @@ function getRequestIp(req) {
   return req.ip || req.socket?.remoteAddress || "";
 }
 
-function allowMetaPurchaseRequest(ip) {
+function allowMetaPurchaseRequest(ip, maxRequests = 20) {
   const now = Date.now();
   const windowMs = 10 * 60 * 1000;
-  const maxRequests = 20;
 
   const previous = metaPurchaseRate.get(ip) || [];
   const fresh = previous.filter((time) => now - time < windowMs);
@@ -1261,8 +1416,11 @@ app.post("/api/meta/purchase", async (req, res) => {
       value: body.value || null,
       payment_method: body.payment_method || null,
       has_phone: Boolean(body.phone),
+      has_name: Boolean(body.first_name || body.last_name),
+      has_city: Boolean(body.city),
       has_fbp: Boolean(body.fbp),
       has_fbc: Boolean(body.fbc),
+      has_xid: Boolean(body.external_id),
       test: body.test || null,
     })
   );
@@ -1335,6 +1493,7 @@ app.post("/api/meta/purchase", async (req, res) => {
       value: cleanValue,
       currency: "GEL",
       phone,
+      email: cleanText(body.email, 200),
       paymentMethod: cleanMethod,
       contentName: content_name,
       contentIds: parseMaybeJsonArray(body.content_ids),
@@ -1342,6 +1501,10 @@ app.post("/api/meta/purchase", async (req, res) => {
       eventSourceUrl: sourceUrl,
       fbp,
       fbc,
+      firstName: cleanText(body.first_name, 100),
+      lastName: cleanText(body.last_name, 100),
+      city: cleanText(body.city, 80),
+      externalId: cleanText(body.external_id, 100).replace(/[^\w.-]/g, ""),
       clientIpAddress: ip,
       clientUserAgent: req.headers["user-agent"] || "",
       testMode: String(test) === "1",
@@ -1353,6 +1516,74 @@ app.post("/api/meta/purchase", async (req, res) => {
     if (body.event_id) recentMetaEventIds.delete(String(body.event_id).slice(0, 200));
     console.error("Meta purchase endpoint error:", error);
     return res.status(500).json({ ok: false, error: error.message });
+  }
+});
+
+// Storefront -> server: "the buyer opened the checkout form". Meta uses it to find people who
+// are close to buying. No personal data is needed here; the visitor ids improve matching.
+const META_CHECKOUT_EVENT_ID_PREFIX = `${STORE_DOMAIN.split(".")[0]}_ic_`;
+
+app.post("/api/meta/event", async (req, res) => {
+  const body = req.body || {};
+
+  try {
+    if (!isStoreRequest(req)) {
+      return res.status(403).json({ ok: false, error: "Origin not allowed" });
+    }
+
+    const ip = getRequestIp(req);
+
+    // Many phones share one mobile-network address, so this limit is wider than for purchases.
+    if (!allowMetaPurchaseRequest(`event:${ip || "unknown"}`, 120)) {
+      return res.status(429).json({ ok: false, error: "Too many requests" });
+    }
+
+    if (body.event_name !== "InitiateCheckout") {
+      return res.status(400).json({ ok: false, error: "Invalid event_name" });
+    }
+
+    const eventId = String(body.event_id || "").slice(0, 200);
+
+    if (!eventId.startsWith(META_CHECKOUT_EVENT_ID_PREFIX) || !/^[\w.-]+$/.test(eventId)) {
+      return res.status(400).json({ ok: false, error: "Invalid event_id" });
+    }
+
+    if (alreadyProcessed(eventId)) {
+      return res.json({ ok: true, duplicate: true });
+    }
+
+    const value = Number(body.value);
+
+    let sourceUrl = String(body.event_source_url || STORE_URL);
+    try {
+      const parsed = new URL(sourceUrl);
+      if (!STORE_ALLOWED_ORIGINS.has(parsed.origin)) sourceUrl = STORE_URL;
+    } catch (error) {
+      sourceUrl = STORE_URL;
+    }
+
+    const result = await sendMetaEvent({
+      eventName: "InitiateCheckout",
+      eventId,
+      value: Number.isFinite(value) && value > 0 && value <= 1000000 ? value : 0,
+      currency: "GEL",
+      contentName: cleanText(body.content_name, 500),
+      contentIds: parseMaybeJsonArray(body.content_ids),
+      contents: parseMaybeJsonArray(body.contents),
+      eventSourceUrl: sourceUrl.slice(0, 500),
+      fbp: body.fbp,
+      fbc: body.fbc,
+      externalId: cleanText(body.external_id, 100).replace(/[^\w.-]/g, ""),
+      clientIpAddress: ip,
+      clientUserAgent: req.headers["user-agent"] || "",
+      testMode: String(body.test || "") === "1",
+    });
+
+    return res.json({ ok: true, meta: result });
+  } catch (error) {
+    if (body.event_id) recentMetaEventIds.delete(String(body.event_id).slice(0, 200));
+    console.error("Meta event endpoint error:", error.message);
+    return res.status(500).json({ ok: false, error: "Meta event failed" });
   }
 });
 
@@ -1457,6 +1688,7 @@ app.post("/api/bog/callback", async (req, res) => {
     const orderLines = extras.lineItems?.nodes || [];
     const sameOrder = orderLines.length === boughtItems.length;
     const clientInfo = orderClientInfo.get(String(numericOrderId)) || {};
+    const person = clientInfo.firstName ? clientInfo : await getShopifyOrderPerson(numericOrderId);
 
     await sendMetaPurchase({
       shopifyOrderId: numericOrderId,
@@ -1477,6 +1709,10 @@ app.post("/api/bog/callback", async (req, res) => {
       eventSourceUrl: orderAttribute(extras, "og_url") || STORE_URL,
       fbp: orderAttribute(extras, "og_fbp"),
       fbc: orderAttribute(extras, "og_fbc"),
+      firstName: person.firstName || "",
+      lastName: person.lastName || "",
+      city: person.city || "",
+      externalId: orderAttribute(extras, "og_xid"),
       clientIpAddress: clientInfo.ip || "",
       clientUserAgent: clientInfo.userAgent || "",
     });
