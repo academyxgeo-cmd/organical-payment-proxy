@@ -13,13 +13,14 @@ process.env.SHOPIFY_CLIENT_ID = "sid";
 process.env.SHOPIFY_CLIENT_SECRET = "ssecret";
 process.env.META_PIXEL_ID = "111";
 process.env.META_ACCESS_TOKEN = "meta-token";
+process.env.RRM_RETRY_MS = "20";
 
 const BASE = `http://127.0.0.1:${process.env.PORT}`;
 const realFetch = globalThis.fetch;
 
 // ---- fakes -----------------------------------------------------------------
 const PRICES = { 44207858778230: 58, 44208420847734: 69.99, 49519546400886: 67 };
-const db = { orders: new Map(), nextOrder: 7000000000001, bog: new Map(), nextBog: 1, meta: [], shopifyCreates: [], failExtras: false };
+const db = { orders: new Map(), nextOrder: 7000000000001, bog: new Map(), nextBog: 1, meta: [], shopifyCreates: [], failExtras: false, rrm: [], rrmCalls: 0, rrmDown: false };
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
@@ -33,7 +34,7 @@ function orderNode(order) {
     email: order.email || null,
     phone: order.phone || null,
     tags: order.tags,
-    shippingAddress: { phone: order.phone || null },
+    shippingAddress: { phone: order.phone || null, firstName: order.firstName, lastName: order.lastName, city: order.city, address1: order.address1 },
     displayFinancialStatus: order.paid ? "PAID" : "PENDING",
     customAttributes: order.attributes,
     currentSubtotalPriceSet: { shopMoney: { amount: subtotal.toFixed(2) } },
@@ -41,6 +42,7 @@ function orderNode(order) {
     lineItems: {
       nodes: order.lines.map((line) => ({
         title: `Product ${line.variantId}`,
+        name: `Product ${line.variantId} - 1 bottle`,
         quantity: line.quantity,
         originalUnitPriceSet: { shopMoney: { amount: line.price.toFixed(2) } },
       })),
@@ -68,6 +70,10 @@ globalThis.fetch = async (input, init = {}) => {
       name: `#${1100 + db.orders.size}`,
       email: payload.email,
       phone: payload.phone,
+      firstName: payload.shipping_address.first_name,
+      lastName: payload.shipping_address.last_name,
+      city: payload.shipping_address.city,
+      address1: payload.shipping_address.address1,
       tags: payload.tags.split(", "),
       paid: false,
       shipping: Number(payload.shipping_lines[0].price),
@@ -111,6 +117,15 @@ globalThis.fetch = async (input, init = {}) => {
       external_order_id: record.payload.external_order_id,
       purchase_units: { currency_code: "GEL", transfer_amount: String(record.paidAmount) },
     });
+  }
+
+  if (url.startsWith("https://vitvli.com/")) {
+    db.rrmCalls++;
+    if (db.rrmDown) return new Response("down", { status: 503 });
+    const lead = JSON.parse(init.body);
+    const known = db.rrm.some((old) => old.id === lead.id);
+    if (!known) db.rrm.push({ ...lead, _url: url, _origin: init.headers.Origin });
+    return new Response(known ? "#0#" : "#1#", { status: 200 });
   }
 
   if (url.startsWith("https://graph.facebook.com/")) {
@@ -473,6 +488,92 @@ await test("InitiateCheckout from the storefront; nothing else is accepted on th
   assert.equal((await postJson("/api/meta/event", { event_name: "InitiateCheckout", event_id: "other_" + id })).status, 400);
   assert.equal((await postJson("/api/meta/event", { event_name: "InitiateCheckout", event_id: id + "_d" }, { Origin: "https://evil.example" })).status, 403);
   assert.equal(db.meta.length, sent);
+});
+
+// ---- RRM / CRM (v1.1.3) --------------------------------------------------------
+const settle = async (check, ms = 1500) => { const end = Date.now() + ms; while (Date.now() < end) { if (check()) return true; await new Promise((r) => setTimeout(r, 15)); } return check(); };
+const callback = (bogId) => realFetch(BASE + "/api/bog/callback", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ body: { order_id: bogId } }) });
+
+await test("paid card order goes to the CRM once, with the same fields as a courier order", async () => {
+  const before = db.rrm.length;
+  const res = await post("/checkout", {
+    ...buyer, v: "1", source: "cart", items: "44207858778230:1,49519546400886:2", city: "ბათუმი", client_total: "201.00",
+    page_url: "https://organical.ge/cart",
+  });
+  assert.equal(res.status, 302);
+  const order = lastOrder();
+  const [bogId] = lastBog();
+  assert.equal(db.rrm.length, before); // nothing before the bank confirms
+  assert.equal((await callback(bogId)).status, 200);
+  assert.equal(order.paid, true);
+  assert.ok(await settle(() => db.rrm.length === before + 1));
+
+  const lead = db.rrm.at(-1);
+  assert.equal(lead._url, "https://vitvli.com/api/shopify/17/contact");
+  assert.equal(lead._origin, "https://organical.ge");
+  assert.equal(lead.sourceId, 17);
+  assert.match(lead.id, /^[0-9a-f]{32}$/);
+  assert.equal(lead.formName, "card-payment");
+  assert.equal(lead.firstName, "ტესტი ტესტაძე");
+  assert.equal(lead.phone, "+995555123456");
+  assert.equal(lead.email, "");
+  const fields = Object.fromEntries(lead.fields.map((f) => [f.key, f.value]));
+  assert.equal(fields["შეკვეთის ნომერი"], order.name);
+  assert.equal(fields["შეკვეთა"], "Product 44207858778230 - 1 bottle × 1 — 58.00 ₾ | Product 49519546400886 - 1 bottle × 2 — 134.00 ₾");
+  assert.equal(fields["ჯამი"], "192.00 ₾");
+  assert.equal(fields["გადახდა"], "ბარათით ონლაინ — გადახდილია");
+  assert.equal(fields["წყარო"], "კალათა");
+  assert.equal(fields["ქალაქი"], "ბათუმი");
+  assert.equal(fields["მისამართი"], "ტესტის ქ. 1");
+  assert.equal(fields["მიწოდება"], "9.00 ₾");
+  assert.equal(fields["სულ მიწოდებით"], "201.00 ₾");
+  assert.equal(fields.page, "https://organical.ge/cart");
+
+  // the bank repeats its callback: still one lead
+  const calls = db.rrmCalls;
+  assert.equal((await callback(bogId)).status, 200);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(db.rrm.length, before + 1);
+  assert.equal(db.rrmCalls, calls);
+});
+
+await test("an order that was not paid never reaches the CRM", async () => {
+  const before = db.rrm.length;
+  await post("/checkout", { ...buyer, v: "1", source: "cart", items: "44207858778230:1", city: "თბილისი", client_total: "65.00" });
+  const [bogId, bog] = lastBog();
+  bog.status = "rejected";
+  assert.equal((await callback(bogId)).status, 200);
+  bog.status = "completed";
+  bog.paidAmount = 10;
+  assert.equal((await callback(bogId)).status, 200);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(lastOrder().paid, false);
+  assert.equal(db.rrm.length, before);
+});
+
+await test("CRM down: the payment still completes; the next callback delivers the lead", async () => {
+  const before = db.rrm.length;
+  db.rrmDown = true;
+  try {
+    await post("/checkout", { ...buyer, v: "1", source: "buy_now", items: "44207858778230:1", city: "თბილისი", client_total: "65.00" });
+    const order = lastOrder();
+    const [bogId] = lastBog();
+    const calls = db.rrmCalls;
+    assert.equal((await callback(bogId)).status, 200);
+    assert.equal(order.paid, true);
+    assert.ok(await settle(() => db.rrmCalls === calls + 3)); // three tries, then it gives up
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(db.rrm.length, before);
+
+    db.rrmDown = false;
+    assert.equal((await callback(bogId)).status, 200);
+    assert.ok(await settle(() => db.rrm.length === before + 1));
+    const fields = Object.fromEntries(db.rrm.at(-1).fields.map((f) => [f.key, f.value]));
+    assert.equal(fields["წყარო"], "პროდუქტის გვერდი");
+    assert.equal(fields["სულ მიწოდებით"], "65.00 ₾");
+  } finally {
+    db.rrmDown = false;
+  }
 });
 
 await test("a forged callback for an unknown bank order does nothing", async () => {
