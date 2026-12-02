@@ -721,6 +721,7 @@ async function getShopifyOrderPerson(orderId) {
             firstName
             lastName
             city
+            address1
           }
         }
       }
@@ -735,11 +736,176 @@ async function getShopifyOrderPerson(orderId) {
       firstName: address.firstName || "",
       lastName: address.lastName || "",
       city: address.city || "",
+      address1: address.address1 || "",
     };
   } catch (error) {
     console.error("Order buyer details unavailable (Meta event still sent):", error.message);
     return {};
   }
+}
+
+// Order lines as the CRM operator needs them: "product - package" x quantity. A query of its own,
+// so that if Shopify ever refuses a field here, only this text is lost (never the payment or Meta).
+async function getShopifyOrderLineNames(orderId) {
+  const query = `
+    query GetOrderLineNames($id: ID!) {
+      node(id: $id) {
+        ... on Order {
+          lineItems(first: 50) {
+            nodes {
+              name
+              quantity
+              originalUnitPriceSet {
+                shopMoney {
+                  amount
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  `;
+
+  try {
+    const data = await shopifyGraphQL(query, { id: `gid://shopify/Order/${orderId}` });
+
+    return (data.node?.lineItems?.nodes || []).map((line) => ({
+      title: line.name || "",
+      quantity: Number(line.quantity || 1),
+      price: Number(line.originalUnitPriceSet?.shopMoney?.amount || 0),
+    }));
+  } catch (error) {
+    console.error("Order line names unavailable (CRM lead uses the plain titles):", error.message);
+    return null;
+  }
+}
+
+
+// -----------------------------
+// RRM (CRM): a card order that the bank confirmed is sent as a lead
+// -----------------------------
+// Courier orders reach RRM from the storefront theme (snippets/rrm-contact-forwarder.liquid). Card orders never
+// pass a storefront form, so this server sends them itself, in the same shape and with the same field names.
+// RRM keeps one lead per "id" and answers "#1#" for a new one, "#0#" for one it already has.
+const RRM_SOURCE_ID = String(
+  process.env.RRM_SOURCE_ID ?? (STORE_DOMAIN === "organical.ge" ? "17" : "")
+).trim();
+const RRM_API_BASE = (process.env.RRM_API_BASE || "https://vitvli.com/api/shopify").replace(/\/+$/, "");
+const RRM_RETRY_MS = Number(process.env.RRM_RETRY_MS || 3000);
+
+function gelText(amount) {
+  return `${(Math.round(Number(amount || 0) * 100) / 100).toFixed(2)} ₾`;
+}
+
+function buildRrmOrderLead({
+  orderId,
+  orderName = "",
+  firstName = "",
+  lastName = "",
+  phone = "",
+  email = "",
+  city = "",
+  address1 = "",
+  lines = [],
+  shippingAmount = 0,
+  total = 0,
+  source = "",
+  pageUrl = "",
+}) {
+  const subtotal = lines.reduce((sum, line) => sum + line.price * line.quantity, 0);
+  const sourceText =
+    source === "cart" ? "კალათა" : source === "buy_now" ? "პროდუქტის გვერდი" : "გადახდის გვერდი";
+
+  // Same keys as the storefront's cart form, so both kinds of order look alike in RRM.
+  const fields = [
+    ["შეკვეთის ნომერი", orderName],
+    [
+      "შეკვეთა",
+      lines
+        .map((line) => `${line.title} × ${line.quantity} — ${gelText(line.price * line.quantity)}`)
+        .join(" | "),
+    ],
+    ["ჯამი", lines.length ? gelText(subtotal) : ""],
+    ["გადახდა", "ბარათით ონლაინ — გადახდილია"],
+    ["წყარო", sourceText],
+    ["ქალაქი", city],
+    ["მისამართი", address1],
+    ["მიწოდება", gelText(shippingAmount)],
+    ["სულ მიწოდებით", gelText(total)],
+    ["page", pageUrl || STORE_URL],
+  ]
+    .filter(([, value]) => String(value || "").trim())
+    .map(([key, value]) => ({ key, value: String(value).slice(0, 1000) }));
+
+  return {
+    sourceId: Number(RRM_SOURCE_ID) || RRM_SOURCE_ID,
+    // Always the same for one order: a repeated bank callback can never create a second lead.
+    id: crypto.createHash("md5").update(`${STORE_DOMAIN}:order:${orderId}`).digest("hex"),
+    formName: "card-payment",
+    createdAt: new Date().toISOString(),
+    firstName: [firstName, lastName].filter(Boolean).join(" "),
+    email: email || "",
+    phone: phone || "",
+    message: "",
+    fields,
+  };
+}
+
+const rrmSentOrders = new Set();
+
+// Never throws and is never waited for by the payment: a CRM that is down cannot delay or fail a paid order.
+async function sendRrmOrderLead(details) {
+  const orderKey = String(details.orderId);
+  if (!RRM_SOURCE_ID || rrmSentOrders.has(orderKey)) return;
+  rrmSentOrders.add(orderKey);
+  if (rrmSentOrders.size > 5000) rrmSentOrders.delete(rrmSentOrders.values().next().value);
+
+  let lastError = "";
+
+  try {
+    const lead = buildRrmOrderLead(details);
+    const url = `${RRM_API_BASE}/${encodeURIComponent(RRM_SOURCE_ID)}/contact`;
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10000);
+
+      try {
+        const response = await fetch(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "User-Agent": "organical-payment-proxy",
+            Origin: STORE_URL,
+            Referer: `${STORE_URL}/`,
+          },
+          body: JSON.stringify(lead),
+          signal: controller.signal,
+        });
+        const answer = (await response.text()).slice(0, 200);
+
+        if (response.ok) {
+          console.log(`RRM LEAD SENT | ${details.orderName} | id=${lead.id} | answer=${answer}`);
+          return;
+        }
+
+        lastError = `HTTP ${response.status}: ${answer}`;
+      } catch (error) {
+        lastError = error.message;
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, RRM_RETRY_MS * attempt));
+    }
+  } catch (error) {
+    lastError = error.message;
+  }
+
+  // Let a later callback for the same order try again.
+  rrmSentOrders.delete(orderKey);
+  console.error(`RRM LEAD FAILED (payment not affected) | ${details.orderName} | ${lastError}`);
 }
 
 function orderAmount(order) {
@@ -1210,6 +1376,7 @@ app.post("/checkout", async (req, res) => {
       firstName,
       lastName,
       city,
+      address1,
     });
 
     console.log(
@@ -1689,6 +1856,33 @@ app.post("/api/bog/callback", async (req, res) => {
     const sameOrder = orderLines.length === boughtItems.length;
     const clientInfo = orderClientInfo.get(String(numericOrderId)) || {};
     const person = clientInfo.firstName ? clientInfo : await getShopifyOrderPerson(numericOrderId);
+
+    // The CRM gets the paid order too. Started here and not waited for (see sendRrmOrderLead).
+    if (RRM_SOURCE_ID && !rrmSentOrders.has(String(numericOrderId))) {
+      const namedLines = await getShopifyOrderLineNames(numericOrderId);
+
+      sendRrmOrderLead({
+        orderId: numericOrderId,
+        orderName: shopifyOrder.name,
+        firstName: person.firstName || "",
+        lastName: person.lastName || "",
+        phone: orderPhone,
+        email: orderEmail,
+        city: person.city || "",
+        address1: person.address1 || "",
+        lines:
+          namedLines ||
+          orderLines.map((line) => ({
+            title: line.title || "",
+            quantity: Number(line.quantity || 1),
+            price: Number(line.originalUnitPriceSet?.shopMoney?.amount || 0),
+          })),
+        shippingAmount: Number(extras.totalShippingPriceSet?.shopMoney?.amount || 0),
+        total: value,
+        source: orderAttribute(extras, "og_source"),
+        pageUrl: orderAttribute(extras, "og_url"),
+      });
+    }
 
     await sendMetaPurchase({
       shopifyOrderId: numericOrderId,

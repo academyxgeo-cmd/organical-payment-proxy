@@ -44,6 +44,21 @@ that is what Meta's "Event Match Quality" score measures.
 - Money: `value` is a number with 2 decimals, `currency` is always `GEL`; `contents[].item_price` is left out when unknown.
 - Both addresses accept requests from the store's own pages only (Origin / Referer) and are rate limited.
 
+## RRM / CRM leads (v1.1.3)
+
+| Order | Who tells RRM | When |
+|---|---|---|
+| Courier / contact forms | storefront theme (`snippets/rrm-contact-forwarder.liquid`) | when the form is sent |
+| Card (BOG) | this server, from `/api/bog/callback` | after the bank confirms and the order is marked paid |
+
+- `POST {RRM_API_BASE}/{RRM_SOURCE_ID}/contact` (default `https://vitvli.com/api/shopify/17/contact` for organical.ge), same JSON
+  as the theme: `sourceId, id, formName ("card-payment"), createdAt, firstName, email, phone, message, fields[{key,value}]`.
+  Fields: `შეკვეთის ნომერი`, `შეკვეთა`, `ჯამი`, `გადახდა`, `წყარო`, `ქალაქი`, `მისამართი`, `მიწოდება`, `სულ მიწოდებით`, `page`.
+- `id` is fixed per Shopify order, RRM keeps one lead per id (answers `#1#` new / `#0#` already there), so repeated bank
+  callbacks never duplicate a lead.
+- It runs in the background with 3 tries; a CRM that is down cannot delay or fail a payment. Log lines: `RRM LEAD SENT` / `RRM LEAD FAILED`.
+- Unpaid attempts (buyer left the bank page) are NOT sent.
+
 ## Environment variables
 
 See [deploy/env.example](deploy/env.example). Required:
@@ -57,7 +72,7 @@ Store: `STORE_NAME` (Organical), `STORE_DOMAIN` (organical.ge), `STORE_LOGO_URL`
 `META_EVENT_ID_PREFIX` (`organical_purchase_`).
 
 Optional: `PORT` (3000), `HOST` (127.0.0.1, or 0.0.0.0 on Render), `TRUST_PROXY` (`loopback`),
-`SHIPPING_TBILISI` (7), `SHIPPING_OTHER` (9), `META_GRAPH_VERSION`, `META_TEST_EVENT_CODE`, `TEST_ENDPOINTS_TOKEN`.
+`SHIPPING_TBILISI` (7), `SHIPPING_OTHER` (9), `RRM_SOURCE_ID` (17 for organical.ge; empty = off), `RRM_API_BASE`, `META_GRAPH_VERSION`, `META_TEST_EVENT_CODE`, `TEST_ENDPOINTS_TOKEN`.
 
 ## Security notes
 
