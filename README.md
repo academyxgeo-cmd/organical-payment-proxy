@@ -59,6 +59,37 @@ that is what Meta's "Event Match Quality" score measures.
 - It runs in the background with 3 tries; a CRM that is down cannot delay or fail a payment. Log lines: `RRM LEAD SENT` / `RRM LEAD FAILED`.
 - Unpaid attempts (buyer left the bank page) are NOT sent.
 
+## RRM invoices (v1.2)
+
+Every order is also created as an **invoice** in RRM (contract from RRM, do not change it; code: `rrm-invoice.js`).
+On by default for organical.ge (`https://vitvli.com/process`, `https://vitvli.com/api/process`); `RRM_ORDER_URL=` (empty) = off.
+
+| Order | Step 1 `Order:TakeOrganicOrder` | Step 2 `IOOrder:UpdateStatusFromOrganic` |
+|---|---|---|
+| Card (BOG), `POST /checkout` | right after the pending Shopify order is created, `paymentMethod: 0` (RRM holds it) | after the bank callback marks the order paid |
+| Courier (cash), `POST /api/order/courier` (called by the theme) | right after the Shopify order is created, `paymentMethod: 1` | never |
+| Shopify's own checkout, webhook `orders/create` | when Shopify reports the order, `1` (or `0` + step 2 if it is already paid) | only when paid |
+
+- Body: `Order:TakeOrganicOrder:#<ORDER_JSON>##<city>#`, `text/plain; charset=utf-8`; every `#` sent as `\H`.
+  `uId` = `ORG-<Shopify order number>`; dates in Georgia time (UTC+4) without offset; phone = 9 digits; `total` with delivery;
+  `deliveryPrice` whole GEL; `items[].orderPrice` = unit price after discount; city argument `tbilisi` or the city in Latin letters.
+- **Product keys:** RRM's `productKey` is the **Shopify product id**, one per product; a package is sent as that key ×
+  bottles (qty multiplied, unit price divided). `rrm-products.json` lists every variant explicitly; a variant that is not
+  there (new product / package) is sent with its product id and the number in its package name ("3 ფლაკონი" → 3).
+  A line with no product id at all (custom line) stops the invoice: tag `RRM-NO-KEY`, log `RRM INVOICE NOT SENT`.
+- **No duplicates** (RRM does not de-duplicate): what was sent is written on the Shopify order as tags — `RRM-<invoice>`,
+  `RRM-PAID`, `RRM-UNKNOWN` — so a repeated callback / webhook / restart never sends again. Repeats only after a clear failure
+  (connection refused, HTTP 5xx, `error:` answer), max 3. A timeout is never repeated: the order gets `RRM-UNKNOWN` and
+  the log line `RRM INVOICE UNKNOWN - check RRM by hand`. If step 1 failed at checkout, the bank callback tries it again.
+- Log lines: `RRM INVOICE CREATED`, `RRM INVOICE FAILED` (with the request body), `RRM INVOICE UNKNOWN`, `RRM INVOICE NOT SENT`,
+  `RRM PAYMENT CONFIRMED`, `RRM PAYMENT NOT CONFIRMED`.
+- Courier endpoint: JSON or form, from the store's pages only (Origin / Referer), rate limited, `request_id` makes a repeat
+  return the same order. Creates a pending Shopify order tagged `Courier (cash)` with Shopify's prices + the delivery fee.
+- Shopify checkout webhook: `POST /api/shopify/orders-create`, HMAC-checked with `SHOPIFY_CLIENT_SECRET`. Register once:
+  `GET /test-shopify-webhook?token=<TEST_ENDPOINTS_TOKEN>&create=1`. Orders this server created and orders made in admin
+  (`source_name` other than `web`) are skipped.
+- Tests: `npm test` (unit tests for the body + an offline flow test with RRM on; nothing leaves the machine).
+
 ## Environment variables
 
 See [deploy/env.example](deploy/env.example). Required:
@@ -72,7 +103,7 @@ Store: `STORE_NAME` (Organical), `STORE_DOMAIN` (organical.ge), `STORE_LOGO_URL`
 `META_EVENT_ID_PREFIX` (`organical_purchase_`).
 
 Optional: `PORT` (3000), `HOST` (127.0.0.1, or 0.0.0.0 on Render), `TRUST_PROXY` (`loopback`),
-`SHIPPING_TBILISI` (7), `SHIPPING_OTHER` (9), `RRM_SOURCE_ID` (17 for organical.ge; empty = off), `RRM_API_BASE`, `META_GRAPH_VERSION`, `META_TEST_EVENT_CODE`, `TEST_ENDPOINTS_TOKEN`.
+`SHIPPING_TBILISI` (7), `SHIPPING_OTHER` (9), `RRM_SOURCE_ID` (17 for organical.ge; empty = off), `RRM_API_BASE`, `RRM_ORDER_URL` / `RRM_STATUS_URL` (production for organical.ge; empty = invoices off), `RRM_PRODUCTS_FILE`, `META_GRAPH_VERSION`, `META_TEST_EVENT_CODE`, `TEST_ENDPOINTS_TOKEN`.
 
 ## Security notes
 

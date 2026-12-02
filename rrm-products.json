@@ -1,0 +1,233 @@
+{
+  "_readme": [
+    "Shopify variant id -> RRM productKey. RRM's productKey is the SHOPIFY PRODUCT ID (owner, 2026-12-02): one key per product; a 2/3/6-bottle package is sent as that key x the number of bottles (units), unit price = package price / bottles.",
+    "A variant missing here is still sent: key = its Shopify product id, units = the number in its package name (\"3 ფლაკონი ...\" -> 3, otherwise 1). Lines here only make that explicit.",
+    "bottles, title, handle, shopify_price: for people only, the server ignores them."
+  ],
+  "variants": {
+    "44207855763574": {
+      "key": "8322786885750",
+      "units": 1,
+      "bottles": 1,
+      "title": "აშვაგანდა — 1 ფლაკონი · 60 დღე",
+      "handle": "ashwagandha",
+      "shopify_price": 58.0
+    },
+    "49078695657590": {
+      "key": "8322786885750",
+      "units": 2,
+      "bottles": 2,
+      "title": "აშვაგანდა — 2 ფლაკონი · სრული კურსი",
+      "handle": "ashwagandha",
+      "shopify_price": 104.0
+    },
+    "49078695690358": {
+      "key": "8322786885750",
+      "units": 3,
+      "bottles": 3,
+      "title": "აშვაგანდა — 3 ფლაკონი · შენარჩუნება",
+      "handle": "ashwagandha",
+      "shopify_price": 147.0
+    },
+    "44207856812150": {
+      "key": "8322787115126",
+      "units": 1,
+      "bottles": 1,
+      "title": "გარცინია კამბოჯია — 1 ფლაკონი · 30 დღე",
+      "handle": "garcinia-cambogia",
+      "shopify_price": 57.0
+    },
+    "49078695854198": {
+      "key": "8322787115126",
+      "units": 2,
+      "bottles": 2,
+      "title": "გარცინია კამბოჯია — 2 ფლაკონი · სრული კურსი",
+      "handle": "garcinia-cambogia",
+      "shopify_price": 100.0
+    },
+    "49078695886966": {
+      "key": "8322787115126",
+      "units": 3,
+      "bottles": 3,
+      "title": "გარცინია კამბოჯია — 3 ფლაკონი · შენარჩუნება",
+      "handle": "garcinia-cambogia",
+      "shopify_price": 139.0
+    },
+    "44207858778230": {
+      "key": "8322788294774",
+      "units": 1,
+      "bottles": 1,
+      "title": "კოლაგენი — 1 ფლაკონი · 30–45 დღე",
+      "handle": "collagen",
+      "shopify_price": 58.0
+    },
+    "49078691692662": {
+      "key": "8322788294774",
+      "units": 2,
+      "bottles": 2,
+      "title": "კოლაგენი — 2 ფლაკონი · სრული კურსი",
+      "handle": "collagen",
+      "shopify_price": 104.0
+    },
+    "49078691725430": {
+      "key": "8322788294774",
+      "units": 3,
+      "bottles": 3,
+      "title": "კოლაგენი — 3 ფლაკონი · შენარჩუნება",
+      "handle": "collagen",
+      "shopify_price": 147.0
+    },
+    "44208420585590": {
+      "key": "8322958131318",
+      "units": 1,
+      "bottles": 1,
+      "title": "MaxHeight — 1 ფლაკონი · 30 დღე",
+      "handle": "maxheight",
+      "shopify_price": 79.99
+    },
+    "49078695919734": {
+      "key": "8322958131318",
+      "units": 3,
+      "bottles": 3,
+      "title": "MaxHeight — 3 ფლაკონი · 3 თვიანი კურსი",
+      "handle": "maxheight",
+      "shopify_price": 199.0
+    },
+    "49078695952502": {
+      "key": "8322958131318",
+      "units": 6,
+      "bottles": 6,
+      "title": "MaxHeight — 6 ფლაკონი · 6-თვიანი კურსი",
+      "handle": "maxheight",
+      "shopify_price": 399.0
+    },
+    "44208420618358": {
+      "key": "8322958164086",
+      "units": 1,
+      "bottles": 1,
+      "title": "NeuroVibe — 1 ფლაკონი · 30 დღე",
+      "handle": "neurovibe",
+      "shopify_price": 55.0
+    },
+    "49078696149110": {
+      "key": "8322958164086",
+      "units": 2,
+      "bottles": 2,
+      "title": "NeuroVibe — 2 ფლაკონი · სრული კურსი",
+      "handle": "neurovibe",
+      "shopify_price": 99.0
+    },
+    "49078696181878": {
+      "key": "8322958164086",
+      "units": 3,
+      "bottles": 3,
+      "title": "NeuroVibe — 3 ფლაკონი · შენარჩუნება",
+      "handle": "neurovibe",
+      "shopify_price": 140.0
+    },
+    "44208420847734": {
+      "key": "8322958229622",
+      "units": 1,
+      "bottles": 1,
+      "title": "Omega 3 Premium — 1 ფლაკონი · 50 დღე",
+      "handle": "omega-3",
+      "shopify_price": 69.99
+    },
+    "49078696280182": {
+      "key": "8322958229622",
+      "units": 2,
+      "bottles": 2,
+      "title": "Omega 3 Premium — 2 ფლაკონი · სრული კურსი",
+      "handle": "omega-3",
+      "shopify_price": 126.0
+    },
+    "49078696312950": {
+      "key": "8322958229622",
+      "units": 3,
+      "bottles": 3,
+      "title": "Omega 3 Premium — 3 ფლაკონი · შენარჩუნება",
+      "handle": "omega-3",
+      "shopify_price": 178.0
+    },
+    "49166377386102": {
+      "key": "9087668682870",
+      "units": 1,
+      "bottles": 1,
+      "title": "ფადოგია აგრესტისი — 1 ფლაკონი",
+      "handle": "fadogia",
+      "shopify_price": 75.0
+    },
+    "49166378827894": {
+      "key": "9087669862518",
+      "units": 1,
+      "bottles": 1,
+      "title": "NAD+ — 1 ფლაკონი · 30 დღე",
+      "handle": "nad-plus",
+      "shopify_price": 75.0
+    },
+    "49280574095478": {
+      "key": "9087669862518",
+      "units": 2,
+      "bottles": 2,
+      "title": "NAD+ — 2 ფლაკონი · 2-თვიანი კურსი",
+      "handle": "nad-plus",
+      "shopify_price": 120.0
+    },
+    "49280574128246": {
+      "key": "9087669862518",
+      "units": 3,
+      "bottles": 3,
+      "title": "NAD+ — 3 ფლაკონი · 3-თვიანი კურსი",
+      "handle": "nad-plus",
+      "shopify_price": 160.0
+    },
+    "49166386298998": {
+      "key": "9087674810486",
+      "units": 1,
+      "bottles": 1,
+      "title": "ReproWell — 1 ფლაკონი · 30 დღე",
+      "handle": "reprowell",
+      "shopify_price": 55.0
+    },
+    "49280574390390": {
+      "key": "9087674810486",
+      "units": 2,
+      "bottles": 2,
+      "title": "ReproWell — 2 ფლაკონი · 2-თვიანი კურსი",
+      "handle": "reprowell",
+      "shopify_price": 100.0
+    },
+    "49280574423158": {
+      "key": "9087674810486",
+      "units": 3,
+      "bottles": 3,
+      "title": "ReproWell — 3 ფლაკონი · 3-თვიანი კურსი",
+      "handle": "reprowell",
+      "shopify_price": 135.0
+    },
+    "49519546400886": {
+      "key": "9162192683126",
+      "units": 1,
+      "bottles": 1,
+      "title": "FitWell — 1 ფლაკონი · 20 დღე",
+      "handle": "fitwell",
+      "shopify_price": 1.0
+    },
+    "49519546433654": {
+      "key": "9162192683126",
+      "units": 2,
+      "bottles": 2,
+      "title": "FitWell — 2 ფლაკონი · 40 დღე",
+      "handle": "fitwell",
+      "shopify_price": 118.0
+    },
+    "49519546466422": {
+      "key": "9162192683126",
+      "units": 3,
+      "bottles": 3,
+      "title": "FitWell — 3 ფლაკონი · 60 დღე",
+      "handle": "fitwell",
+      "shopify_price": 164.0
+    }
+  }
+}

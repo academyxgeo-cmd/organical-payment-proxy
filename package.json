@@ -1,12 +1,12 @@
 {
   "name": "organical-bog-payment",
-  "version": "1.1.3",
+  "version": "1.2.0",
   "description": "Organical.ge BOG direct checkout bridge for Shopify",
   "main": "server.js",
   "type": "module",
   "scripts": {
     "start": "node server.js",
-    "test": "node test/checkout.test.mjs"
+    "test": "node test/rrm-invoice.test.mjs && node test/checkout.test.mjs && node test/rrm-flow.test.mjs"
   },
   "dependencies": {
     "express": "^4.18.3"

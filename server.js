@@ -2,6 +2,7 @@ import express from "express";
 import crypto from "crypto";
 import path from "path";
 import { fileURLToPath } from "url";
+import fs from "fs";
 import {
   renderCheckoutPage,
   renderConfirmAmountPage,
@@ -9,6 +10,16 @@ import {
   renderPaymentFailed,
   renderErrorPage,
 } from "./pages.js";
+import {
+  PAYMENT_CARD,
+  PAYMENT_CASH,
+  buildTakeOrder,
+  buildStatusUpdate,
+  invoiceNumber,
+  readProductMap,
+  rrmPhone,
+  sendRrm,
+} from "./rrm-invoice.js";
 
 const APP_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -24,7 +35,15 @@ const HOST = process.env.HOST || (IS_RENDER ? "0.0.0.0" : "127.0.0.1");
 // so req.ip is the real client and a client-sent X-Forwarded-For is ignored.
 app.set("trust proxy", process.env.TRUST_PROXY || (IS_RENDER ? true : "loopback"));
 
-app.use(express.json());
+// rawBody: Shopify signs the exact bytes of a webhook (see /api/shopify/orders-create).
+app.use(
+  express.json({
+    limit: "1mb",
+    verify: (req, res, buf) => {
+      if (req.originalUrl.startsWith("/api/shopify/")) req.rawBody = Buffer.from(buf);
+    },
+  })
+);
 // Font and logo for the customer pages (copied from the storefront theme).
 app.use(
   "/assets",
@@ -908,6 +927,207 @@ async function sendRrmOrderLead(details) {
   console.error(`RRM LEAD FAILED (payment not affected) | ${details.orderName} | ${lastError}`);
 }
 
+// -----------------------------
+// RRM (CRM): every order is also created as an INVOICE in RRM (contract and rules: rrm-invoice.js)
+// -----------------------------
+// ON by default for organical.ge (production addresses below): every call creates a real invoice couriers see.
+//   RRM_ORDER_URL   step 1, Order:TakeOrganicOrder          (production: https://vitvli.com/process)
+//   RRM_STATUS_URL  step 2, IOOrder:UpdateStatusFromOrganic (production: https://vitvli.com/api/process)
+// What is sent for one order is written on the Shopify order as tags, so nothing is sent twice,
+// not even after a restart:  RRM-<invoice number>, RRM-PAID, RRM-UNKNOWN (sent, answer lost: check in RRM
+// by hand, never repeated automatically), RRM-NO-KEY (a product has no RRM key: nothing sent).
+// Default for organical.ge: RRM's production addresses (owner, 2026-12-02: no test address).
+// RRM_ORDER_URL= (empty) switches invoices off.
+const RRM_ORDER_URL = String(
+  process.env.RRM_ORDER_URL ?? (STORE_DOMAIN === "organical.ge" ? "https://vitvli.com/process" : "")
+).trim();
+const RRM_STATUS_URL = String(
+  process.env.RRM_STATUS_URL ?? (STORE_DOMAIN === "organical.ge" ? "https://vitvli.com/api/process" : "")
+).trim();
+const RRM_INVOICE_RETRY_MS = Number(process.env.RRM_INVOICE_RETRY_MS || 3000);
+const RRM_PRODUCTS_FILE = process.env.RRM_PRODUCTS_FILE || path.join(APP_DIR, "rrm-products.json");
+
+const ORDER_TAG_CARD = "BOG Direct Checkout";
+const ORDER_TAG_COURIER = "Courier (cash)";
+
+// Read on every order, so a new key in the file works without a restart.
+function rrmProductMap() {
+  try {
+    return readProductMap(JSON.parse(fs.readFileSync(RRM_PRODUCTS_FILE, "utf8")));
+  } catch (error) {
+    console.error(`RRM PRODUCTS FILE UNREADABLE | ${RRM_PRODUCTS_FILE} | ${error.message}`);
+    return new Map();
+  }
+}
+
+// The order as Shopify's REST API (and the orders/create webhook) shows it: line_items carry variant_id
+// without the read_products scope, which GraphQL would need.
+async function getOrderRest(orderId) {
+  const shop = requiredEnv("SHOPIFY_SHOP");
+  const token = await getShopifyToken();
+  const fields = [
+    "id", "name", "order_number", "created_at", "tags", "email", "phone", "shipping_address",
+    "billing_address", "current_total_price", "total_price", "total_shipping_price_set",
+    "shipping_lines", "line_items", "financial_status", "source_name",
+  ].join(",");
+
+  const response = await fetch(
+    `https://${shop}/admin/api/2026-04/orders/${encodeURIComponent(orderId)}.json?fields=${fields}`,
+    { headers: { "X-Shopify-Access-Token": token, Accept: "application/json" } }
+  );
+  const text = await response.text();
+
+  if (!response.ok) throw new Error(`Shopify order read failed (${response.status}): ${text.slice(0, 300)}`);
+
+  return JSON.parse(text).order;
+}
+
+function orderTagList(order) {
+  return String(order?.tags || "")
+    .split(",")
+    .map((tag) => tag.trim())
+    .filter(Boolean);
+}
+
+async function addOrderTags(orderId, tags) {
+  try {
+    const data = await shopifyGraphQL(
+      `mutation AddOrderTags($id: ID!, $tags: [String!]!) {
+        tagsAdd(id: $id, tags: $tags) { userErrors { field message } }
+      }`,
+      { id: `gid://shopify/Order/${orderId}`, tags }
+    );
+    const errors = data.tagsAdd?.userErrors || [];
+    if (errors.length) throw new Error(JSON.stringify(errors));
+  } catch (error) {
+    console.error(`RRM TAG NOT SAVED | order ${orderId} | ${tags.join(",")} | ${error.message}`);
+  }
+}
+
+const rrmInvoiceJobs = new Map();
+const rrmStatusJobs = new Map();
+
+// One job per order at a time: a second caller (callback twice, webhook twice) waits for the first.
+function once(jobs, key, run) {
+  if (jobs.has(key)) return jobs.get(key);
+  const job = run().finally(() => jobs.delete(key));
+  jobs.set(key, job);
+  return job;
+}
+
+// Step 1. Never throws. Returns { status: "ok" | "off" | "no-key" | "failed" | "unknown", invoice, uId, paid }
+function ensureRrmInvoice(orderId, paymentMethod, knownOrder = null) {
+  return once(rrmInvoiceJobs, String(orderId), () => createRrmInvoice(String(orderId), paymentMethod, knownOrder));
+}
+
+async function createRrmInvoice(orderId, paymentMethod, knownOrder) {
+  if (!RRM_ORDER_URL) return { status: "off" };
+  let label = `order ${orderId}`;
+
+  try {
+    // Webhook data can be older than the tags written meanwhile: read the order again when possible.
+    const order = await getOrderRest(orderId).catch((error) => {
+      if (!knownOrder) throw error;
+      console.warn(`RRM | ${label} | order re-read failed, using the webhook data | ${error.message}`);
+      return knownOrder;
+    });
+    label = order.name || label;
+    const tags = orderTagList(order);
+    const paid = tags.includes("RRM-PAID");
+    const existing = tags.map((tag) => tag.match(/^RRM-(\d+)$/)).find(Boolean);
+    const uIdOf = () => `ORG-${order.order_number || String(order.name || "").replace(/\D/g, "")}`;
+
+    if (existing) return { status: "ok", invoice: existing[1], uId: uIdOf(), paid };
+
+    if (tags.includes("RRM-UNKNOWN")) {
+      console.warn(`RRM INVOICE SKIPPED | ${label} | an earlier send got no answer: check RRM by hand`);
+      return { status: "unknown", uId: uIdOf(), paid };
+    }
+
+    const built = buildTakeOrder(order, {
+      paymentMethod,
+      productMap: rrmProductMap(),
+      isTbilisi,
+      toLatin: georgianToLatin,
+    });
+
+    if (!built.ok) {
+      console.error(
+        `RRM INVOICE NOT SENT | ${label} | ${built.uId} | no RRM productKey for: ${built.missing.join("; ")} | add it to rrm-products.json and enter this order in RRM by hand`
+      );
+      await addOrderTags(orderId, ["RRM-NO-KEY"]);
+      return { status: "no-key", uId: built.uId, paid };
+    }
+
+    const result = await sendRrm({
+      url: RRM_ORDER_URL,
+      body: built.body,
+      fetchImpl: fetch,
+      isGood: (answer) => Boolean(invoiceNumber(answer)),
+      retryMs: RRM_INVOICE_RETRY_MS,
+    });
+
+    if (result.status === "ok") {
+      const invoice = invoiceNumber(result.answer);
+      console.log(
+        `RRM INVOICE CREATED | ${label} | ${built.uId} | invoice=${invoice} | payment=${paymentMethod === PAYMENT_CARD ? "card" : "cash"} | city=${built.city} | lines=${built.payload.items.length} | total=${built.payload.order.total}`
+      );
+      await addOrderTags(orderId, [`RRM-${invoice}`]);
+      return { status: "ok", invoice, uId: built.uId, paid };
+    }
+
+    if (result.status === "unknown") {
+      await addOrderTags(orderId, ["RRM-UNKNOWN"]);
+      console.error(
+        `RRM INVOICE UNKNOWN - check RRM by hand, not repeated | ${label} | ${built.uId} | ${result.log.join(" | ")} | body=${built.body}`
+      );
+      return { status: "unknown", uId: built.uId, paid };
+    }
+
+    console.error(`RRM INVOICE FAILED | ${label} | ${built.uId} | ${result.log.join(" | ")} | body=${built.body}`);
+    return { status: "failed", uId: built.uId, paid };
+  } catch (error) {
+    console.error(`RRM INVOICE FAILED | ${label} | ${error.message}`);
+    return { status: "failed" };
+  }
+}
+
+// Step 2, card orders only, after the bank confirmed the payment. Never throws.
+function confirmRrmPayment(orderId, knownOrder = null) {
+  return once(rrmStatusJobs, String(orderId), async () => {
+    if (!RRM_ORDER_URL || !RRM_STATUS_URL) return { status: "off" };
+
+    const invoice = await ensureRrmInvoice(orderId, PAYMENT_CARD, knownOrder);
+    if (invoice.paid) return { status: "ok" };
+
+    if (invoice.status !== "ok") {
+      console.error(
+        `RRM PAYMENT NOT CONFIRMED | order ${orderId} | ${invoice.uId || ""} | the invoice is ${invoice.status}: mark it paid in RRM by hand`
+      );
+      return { status: invoice.status };
+    }
+
+    const result = await sendRrm({
+      url: RRM_STATUS_URL,
+      body: buildStatusUpdate(invoice.uId),
+      fetchImpl: fetch,
+      isGood: (answer) => answer === "#0#",
+      retryMs: RRM_INVOICE_RETRY_MS,
+    });
+
+    if (result.status === "ok") {
+      console.log(`RRM PAYMENT CONFIRMED | ${invoice.uId} | invoice=${invoice.invoice}`);
+      await addOrderTags(orderId, ["RRM-PAID"]);
+      return { status: "ok" };
+    }
+
+    console.error(
+      `RRM PAYMENT NOT CONFIRMED | ${invoice.uId} | invoice=${invoice.invoice} | ${result.log.join(" | ")}${/not found/i.test(result.answer) ? " | RRM has no invoice with this uId" : ""}`
+    );
+    return { status: result.status };
+  });
+}
+
 function orderAmount(order) {
   const outstanding = Number(order.totalOutstandingSet?.shopMoney?.amount || 0);
 
@@ -935,6 +1155,8 @@ async function createPendingShopifyOrder({
   address1,
   shipping,
   attributes = {},
+  tags = `${ORDER_TAG_CARD}, ${STORE_NAME}`,
+  note = `Created from ${STORE_NAME} custom BOG direct checkout`,
 }) {
   const shop = requiredEnv("SHOPIFY_SHOP");
   const token = await getShopifyToken();
@@ -954,8 +1176,8 @@ async function createPendingShopifyOrder({
       financial_status: "pending",
       email: email || undefined,
       phone: normalizedPhone || undefined,
-      tags: `BOG Direct Checkout, ${STORE_NAME}`,
-      note: `Created from ${STORE_NAME} custom BOG direct checkout`,
+      tags,
+      note,
       note_attributes: noteAttributes.length ? noteAttributes : undefined,
       shipping_address: {
         first_name: firstName,
@@ -1367,6 +1589,10 @@ app.post("/checkout", async (req, res) => {
     });
 
     const numericOrderId = createdOrder.id;
+
+    // RRM invoice, held by RRM until the payment is confirmed (bank callback). Not waited for.
+    ensureRrmInvoice(numericOrderId, PAYMENT_CARD);
+
     const order = await getShopifyOrder(numericOrderId);
     const total = orderAmount(order);
 
@@ -1831,6 +2057,9 @@ app.post("/api/bog/callback", async (req, res) => {
       console.log("Shopify order already paid:", shopifyOrder.name);
     }
 
+    // RRM: release the invoice for delivery (creates it first if step 1 never got through).
+    confirmRrmPayment(numericOrderId);
+
     const money = shopifyOrder.currentTotalPriceSet?.shopMoney;
 
     const orderEmail = shopifyOrder.email || "";
@@ -1917,6 +2146,167 @@ app.post("/api/bog/callback", async (req, res) => {
   } catch (error) {
     console.error("BOG callback error:", error);
     return res.sendStatus(500);
+  }
+});
+
+// -----------------------------
+// Courier (cash) order from the storefront: a real Shopify order + the RRM invoice
+// -----------------------------
+// The storefront's courier form calls this before it sends its contact form (which stays as a backup).
+// JSON or form body: items, first_name, last_name, phone, city, address1, [email], [discount_codes],
+// [page_url], [request_id]. Answer: { ok, order, total }. Prices come from Shopify only.
+const courierRequests = new Map();
+
+app.post("/api/order/courier", async (req, res) => {
+  if (!isStoreRequest(req)) return res.status(403).json({ ok: false, error: "forbidden" });
+
+  try {
+    const body = req.body || {};
+    const items = parseItems(body);
+    const firstName = cleanText(body.first_name, 80);
+    const lastName = cleanText(body.last_name, 80);
+    const phone = rrmPhone(body.phone);
+    const city = cleanText(body.city, 80);
+    const address1 = cleanText(body.address1, 200);
+    const email = cleanText(body.email, 200);
+    const requestId = cleanText(body.request_id, 64).replace(/[^\w-]/g, "");
+
+    if (!items.length || !firstName || !city || !address1 || !/^5\d{8}$/.test(phone)) {
+      return res.status(400).json({ ok: false, error: "invalid" });
+    }
+
+    // The same form sent twice (double click, network repeat) gives the same order.
+    const now = Date.now();
+    for (const [id, saved] of courierRequests) if (now - saved.time > 30 * 60 * 1000) courierRequests.delete(id);
+    if (requestId && courierRequests.has(requestId)) return res.json(await courierRequests.get(requestId).result);
+
+    const ip = getRequestIp(req);
+    if (!allowCheckoutRequest(ip || "unknown")) {
+      console.warn("COURIER ORDER REJECTED | rate limit | ip=", ip);
+      return res.status(429).json({ ok: false, error: "rate_limited" });
+    }
+
+    let pageUrl = "";
+    try {
+      const parsed = new URL(String(body.page_url || ""));
+      if (STORE_ALLOWED_ORIGINS.has(parsed.origin)) pageUrl = parsed.href.slice(0, 500);
+    } catch (error) {
+      pageUrl = "";
+    }
+
+    const run = (async () => {
+      const shipping = shippingFor(city);
+      const created = await createPendingShopifyOrder({
+        items,
+        firstName,
+        lastName,
+        phone,
+        email: /@orders\./i.test(email) ? "" : email,
+        city,
+        address1,
+        shipping,
+        tags: `${ORDER_TAG_COURIER}, ${STORE_NAME}`,
+        note: `Created from ${STORE_NAME} storefront courier form - payment on delivery (cash or card)`,
+        attributes: {
+          og_source: "courier",
+          og_items: items.map((item) => `${item.variantId}:${item.quantity}`).join(","),
+          og_discount_codes: cleanText(body.discount_codes, 100),
+          og_url: pageUrl,
+        },
+      });
+      const order = await getOrderRest(created.id);
+      const total = Number(order.current_total_price ?? order.total_price ?? 0);
+
+      console.log(
+        `COURIER ORDER | ${order.name} | lines=${items.length} | ${shipping.zone} +${shipping.price} | total=${total} GEL`
+      );
+
+      ensureRrmInvoice(created.id, PAYMENT_CASH, order);
+      return { ok: true, order: order.name, total };
+    })();
+
+    if (requestId) courierRequests.set(requestId, { time: now, result: run });
+
+    try {
+      return res.json(await run);
+    } catch (error) {
+      if (requestId) courierRequests.delete(requestId);
+      throw error;
+    }
+  } catch (error) {
+    console.error("COURIER ORDER FAILED:", error.message);
+    return res.status(500).json({ ok: false, error: "failed" });
+  }
+});
+
+// -----------------------------
+// Orders from Shopify's own checkout (organical.ge/checkout, the backup way to buy) -> RRM invoice
+// -----------------------------
+// Shopify webhook orders/create, signed with the app's client secret. Register it once with
+// GET /test-shopify-webhook?token=... Orders this server created itself are skipped (handled above).
+function validShopifySignature(req) {
+  const secret = process.env.SHOPIFY_CLIENT_SECRET || "";
+  const given = String(req.headers["x-shopify-hmac-sha256"] || "");
+  if (!secret || !given || !req.rawBody) return false;
+
+  const expected = crypto.createHmac("sha256", secret).update(req.rawBody).digest("base64");
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+app.post("/api/shopify/orders-create", (req, res) => {
+  if (!validShopifySignature(req)) {
+    console.warn("SHOPIFY WEBHOOK REJECTED | bad signature");
+    return res.sendStatus(401);
+  }
+
+  // Answer at once: Shopify repeats a webhook that is not answered within 5 seconds.
+  res.sendStatus(200);
+
+  const order = req.body || {};
+  const tags = orderTagList(order);
+
+  if (tags.includes(ORDER_TAG_CARD) || tags.includes(ORDER_TAG_COURIER)) return;
+
+  if (order.source_name !== "web") {
+    console.log(`SHOPIFY ORDER NOT SENT TO RRM | ${order.name} | source=${order.source_name} (only online store checkout orders)`);
+    return;
+  }
+
+  const paid = order.financial_status === "paid";
+  console.log(`SHOPIFY CHECKOUT ORDER | ${order.name} | ${order.financial_status} | total=${order.current_total_price}`);
+
+  if (paid) confirmRrmPayment(order.id, order);
+  else ensureRrmInvoice(order.id, PAYMENT_CASH, order);
+});
+
+// Shows (and creates when missing) the orders/create webhook of this app. Hidden without TEST_ENDPOINTS_TOKEN.
+app.get("/test-shopify-webhook", async (req, res) => {
+  try {
+    const uri = `${requiredEnv("APP_URL")}/api/shopify/orders-create`;
+    const list = await shopifyGraphQL(
+      `query { webhookSubscriptions(first: 50, topics: [ORDERS_CREATE]) { nodes { id topic uri } } }`
+    );
+    const nodes = list.webhookSubscriptions?.nodes || [];
+    const found = nodes.find((node) => node.uri === uri);
+
+    if (found || req.query.create !== "1") {
+      return res.json({ uri, registered: Boolean(found), subscriptions: nodes, create: "add &create=1 to register" });
+    }
+
+    const made = await shopifyGraphQL(
+      `mutation Hook($uri: String!) {
+        webhookSubscriptionCreate(topic: ORDERS_CREATE, webhookSubscription: { uri: $uri, format: JSON }) {
+          webhookSubscription { id topic uri }
+          userErrors { field message }
+        }
+      }`,
+      { uri }
+    );
+    return res.json({ uri, created: made.webhookSubscriptionCreate });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
   }
 });
 
