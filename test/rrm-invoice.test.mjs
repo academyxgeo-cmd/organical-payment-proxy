@@ -107,6 +107,8 @@ await test("name: split at the first space; one word -> empty last name", () => 
   const order = structuredClone(baseOrder);
   order.shipping_address.last_name = "";
   assert.equal(buildTakeOrder(order, opts()).payload.order.lastName, "");
+  order.shipping_address.last_name = "-"; // one-word name: the server puts "-" on the Shopify address
+  assert.deepEqual([buildTakeOrder(order, opts()).payload.order.firstName, buildTakeOrder(order, opts()).payload.order.lastName], ["ნინო", ""]);
 });
 
 await test("city argument: exactly tbilisi, otherwise Latin letters", () => {

@@ -369,6 +369,16 @@ await test("courier: Shopify order (pending, courier tag) + cash invoice; same r
   assert.equal(db.statuses.includes(invoice.data.order.uId), false); // cash: no payment confirmation
 });
 
+await test("courier: one-word name -> Shopify address gets \"-\", RRM gets an empty last name", async () => {
+  const res = await postJson("/api/order/courier", { first_name: "გიორგი", last_name: "", phone: "599111222", items: "44207858778230:1", city: "თბილისი", address1: "მისამართი დაზუსტდება ზარით" }, store);
+  assert.equal(res.status, 200);
+  const order = lastOrder();
+  assert.equal(order.lastName, "-");
+  assert.ok(await settle(() => order.tags.some((t) => /^RRM-\d+$/.test(t))));
+  assert.equal(db.invoices.at(-1).data.order.firstName, "გიორგი");
+  assert.equal(db.invoices.at(-1).data.order.lastName, "");
+});
+
 await test("courier: refused from other sites and with bad data", async () => {
   const good = { ...buyer, items: "44207858778230:1", city: "თბილისი" };
   assert.equal((await postJson("/api/order/courier", good, { Origin: "https://evil.test" })).status, 403);
