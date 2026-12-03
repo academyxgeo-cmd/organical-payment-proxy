@@ -53,7 +53,7 @@ that is what Meta's "Event Match Quality" score measures.
 
 - `POST {RRM_API_BASE}/{RRM_SOURCE_ID}/contact` (default `https://vitvli.com/api/shopify/17/contact` for organical.ge), same JSON
   as the theme: `sourceId, id, formName ("card-payment"), createdAt, firstName, email, phone, message, fields[{key,value}]`.
-  Fields: `შეკვეთის ნომერი`, `შეკვეთა`, `ჯამი`, `გადახდა`, `წყარო`, `ქალაქი`, `მისამართი`, `მიწოდება`, `სულ მიწოდებით`, `page`.
+  Fields: `შეკვეთის ნომერი`, `შეკვეთა`, `ჯამი`, `payment` (`online payment`; courier leads from the theme carry `cash`), `წყარო`, `ქალაქი`, `მისამართი`, `მიწოდება`, `სულ მიწოდებით`, `page`.
 - `id` is fixed per Shopify order, RRM keeps one lead per id (answers `#1#` new / `#0#` already there), so repeated bank
   callbacks never duplicate a lead.
 - It runs in the background with 3 tries; a CRM that is down cannot delay or fail a payment. Log lines: `RRM LEAD SENT` / `RRM LEAD FAILED`.

@@ -846,7 +846,8 @@ function buildRrmOrderLead({
         .join(" | "),
     ],
     ["ჯამი", lines.length ? gelText(subtotal) : ""],
-    ["გადახდა", "ბარათით ონლაინ — გადახდილია"],
+    // RRM reads the payment type from "payment": "online payment" (card) / "cash" (courier, set by the theme).
+    ["payment", "online payment"],
     ["წყარო", sourceText],
     ["ქალაქი", city],
     ["მისამართი", address1],
