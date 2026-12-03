@@ -32,7 +32,8 @@ that is what Meta's "Event Match Quality" score measures.
 | Order | Who sends `Purchase` | When |
 |---|---|---|
 | Card (BOG) | this server, from `/api/bog/callback` | after the bank confirms the payment |
-| Courier / pay on delivery | storefront theme → `POST /api/meta/purchase` (theme: `snippets/og-meta.liquid`) | after Shopify confirms the order form was sent |
+| Courier / pay on delivery (v1.2.3) | this server, from `POST /api/order/courier`, as soon as the Shopify order exists (same `event_id` as the page pixel; Shopify total, contents, fn/ln/ph/ct/country/external_id, fbp/fbc, buyer ip + user agent) | at the order |
+| Courier, older themes | storefront theme → `POST /api/meta/purchase` (theme: `snippets/og-meta.liquid`) | after Shopify confirms the order form was sent |
 
 - `POST /api/meta/purchase` — `event_id` (`organical_purchase_…`), `value`, `payment_method`, plus `phone`, `first_name`,
   `last_name`, `city`, `external_id`, `fbp`, `fbc`, `content_ids`, `contents`, `event_source_url`.

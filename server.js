@@ -2198,6 +2198,14 @@ app.post("/api/order/courier", async (req, res) => {
       pageUrl = "";
     }
 
+    const clientUserAgent = String(req.headers["user-agent"] || "");
+    const metaIds = {
+      eventId: courierPurchaseEventId(body.event_id),
+      fbp: cleanFbId(body.fbp) || cleanFbId(cookieValue(req, "_fbp")),
+      fbc: cleanFbId(body.fbc) || cleanFbId(cookieValue(req, "_fbc")),
+      externalId: cleanText(body.external_id, 100).replace(/[^\w.-]/g, ""),
+    };
+
     const run = (async () => {
       const shipping = shippingFor(city);
       const created = await createPendingShopifyOrder({
@@ -2226,6 +2234,20 @@ app.post("/api/order/courier", async (req, res) => {
       );
 
       ensureRrmInvoice(created.id, PAYMENT_CASH, order);
+      sendCourierPurchase({
+        order,
+        eventId: metaIds.eventId || `${META_EVENT_ID_PREFIX}s${created.id}`,
+        firstName,
+        lastName,
+        phone,
+        city,
+        fbp: metaIds.fbp,
+        fbc: metaIds.fbc,
+        externalId: metaIds.externalId,
+        pageUrl,
+        clientIpAddress: ip,
+        clientUserAgent,
+      });
       return { ok: true, order: order.name, total };
     })();
 
@@ -2242,6 +2264,62 @@ app.post("/api/order/courier", async (req, res) => {
     return res.status(500).json({ ok: false, error: "failed" });
   }
 });
+
+// -----------------------------
+// Meta Purchase for a courier order (v1.2.3)
+// -----------------------------
+// Sent as soon as the Shopify order exists, so it no longer depends on the buyer reaching the "thank you" page
+// (Shopify's robot check or a closed tab lost those). The theme passes the event_id the page pixel will use for
+// the same order (og-meta), so Meta counts it once; a later POST /api/meta/purchase with that id is skipped here.
+// Money and products come from the Shopify order; ip / user agent are the buyer's own (the request comes from
+// the buyer's browser). Never waits, never throws: the order is already made.
+function courierPurchaseEventId(raw) {
+  const id = String(raw || "").trim().slice(0, 200);
+  return id.startsWith(META_EVENT_ID_PREFIX) && /^[\w.-]+$/.test(id) ? id : "";
+}
+
+function sendCourierPurchase({ order, eventId, ...person }) {
+  if (alreadyProcessed(eventId)) {
+    console.log(`META COURIER PURCHASE SKIPPED | ${order.name} | duplicate event_id=${eventId}`);
+    return;
+  }
+
+  const lines = (order.line_items || []).map((line) => {
+    const quantity = Math.max(1, Math.floor(Number(line.quantity || 1)));
+    const discount = (line.discount_allocations || []).reduce((sum, d) => sum + Number(d.amount || 0), 0);
+    return {
+      id: String(line.variant_id || ""),
+      quantity,
+      item_price: (Number(line.price || 0) * quantity - discount) / quantity,
+      title: String(line.title || line.name || ""),
+    };
+  });
+
+  sendMetaPurchase({
+    eventId,
+    shopifyOrderId: order.id,
+    value: Number(order.current_total_price ?? order.total_price ?? 0),
+    currency: "GEL",
+    phone: person.phone,
+    paymentMethod: "ნაღდი ანგარიშსწორება",
+    contentName: lines.map((line) => line.title).join(", "),
+    contentIds: lines.map((line) => line.id).filter(Boolean),
+    contents: lines,
+    eventSourceUrl: person.pageUrl || STORE_URL,
+    fbp: person.fbp,
+    fbc: person.fbc,
+    firstName: person.firstName,
+    lastName: person.lastName,
+    city: person.city,
+    externalId: person.externalId,
+    clientIpAddress: person.clientIpAddress,
+    clientUserAgent: person.clientUserAgent,
+  }).catch((error) => {
+    // A later /api/meta/purchase from the page may still deliver it.
+    recentMetaEventIds.delete(eventId);
+    console.error(`META COURIER PURCHASE FAILED | ${order.name} | ${error.message}`);
+  });
+}
 
 // -----------------------------
 // Orders from Shopify's own checkout (organical.ge/checkout, the backup way to buy) -> RRM invoice
