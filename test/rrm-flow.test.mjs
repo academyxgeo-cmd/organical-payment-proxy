@@ -43,7 +43,7 @@ const realFetch = globalThis.fetch;
 const PRICES = { 44207858778230: 58, 44208420847734: 69.99, 49078691725430: 147, 49519546400886: 67 };
 const db = {
   orders: new Map(), nextOrder: 8000000000001, bog: new Map(), nextBog: 1,
-  invoices: [], statuses: [], nextInvoice: 500, rrmMode: "ok", rrmCalls: 0,
+  invoices: [], statuses: [], nextInvoice: 500, rrmMode: "ok", rrmCalls: 0, meta: [],
 };
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
@@ -186,7 +186,10 @@ globalThis.fetch = async (input, init = {}) => {
     return new Response("#0#", { status: 200 });
   }
 
-  if (url.startsWith("https://graph.facebook.com/")) return json({ events_received: 1 });
+  if (url.startsWith("https://graph.facebook.com/")) {
+    db.meta.push(JSON.parse(init.body).data[0]);
+    return json({ events_received: 1 });
+  }
 
   throw new Error(`unexpected outbound request in test: ${url}`);
 };
@@ -377,6 +380,52 @@ await test("courier: one-word name -> Shopify address gets \"-\", RRM gets an em
   assert.ok(await settle(() => order.tags.some((t) => /^RRM-\d+$/.test(t))));
   assert.equal(db.invoices.at(-1).data.order.firstName, "გიორგი");
   assert.equal(db.invoices.at(-1).data.order.lastName, "");
+});
+
+await test("courier: Meta Purchase from the server, same event id as the page pixel, sent once", async () => {
+  const before = db.meta.length;
+  const res = await postJson("/api/order/courier", {
+    ...buyer, items: "44208420847734:2,44207858778230:1", city: "ბათუმი", request_id: "meta-1",
+    event_id: "organical_purchase_cABC123", fbp: "fb.1.1700000000000.42", fbc: "fb.1.1700000000000.IwAR1", external_id: "og.abc_def",
+    page_url: "https://organical.ge/cart",
+  }, { ...store, "User-Agent": "TestBrowser/1.0" });
+  assert.equal(res.status, 200);
+  assert.ok(await settle(() => db.meta.length === before + 1));
+  const event = db.meta.at(-1);
+  const order = lastOrder();
+  assert.equal(event.event_name, "Purchase");
+  assert.equal(event.event_id, "organical_purchase_cABC123");
+  assert.equal(event.custom_data.value, 206.98); // Shopify total with the 9 GEL delivery
+  assert.equal(event.custom_data.currency, "GEL");
+  assert.equal(event.custom_data.order_id, String(order.id));
+  assert.deepEqual(event.custom_data.contents, [
+    { id: "44208420847734", quantity: 2, item_price: 69.99 },
+    { id: "44207858778230", quantity: 1, item_price: 58 },
+  ]);
+  assert.equal(event.custom_data.num_items, 3);
+  assert.equal(event.event_source_url, "https://organical.ge/cart");
+  const u = event.user_data;
+  for (const key of ["ph", "fn", "ln", "ct", "country", "external_id"]) assert.ok(u[key] && u[key].length, key);
+  assert.equal(u.fbp, "fb.1.1700000000000.42");
+  assert.equal(u.fbc, "fb.1.1700000000000.IwAR1");
+  assert.equal(u.client_user_agent, "TestBrowser/1.0");
+  assert.equal(u.client_ip_address, "127.0.0.1");
+
+  // the page reports the same order after the "thank you" page: skipped, not sent twice
+  const page = await (await form("/api/meta/purchase", { event_id: "organical_purchase_cABC123", value: "206.98", payment_method: "ნაღდი ანგარიშსწორება", phone: "555123456" }, store)).json();
+  assert.equal(page.duplicate, true);
+  // the same form sent again (double click): same order, no second event
+  await postJson("/api/order/courier", { ...buyer, items: "44208420847734:2,44207858778230:1", city: "ბათუმი", request_id: "meta-1", event_id: "organical_purchase_cABC123" }, store);
+  await quiet();
+  assert.equal(db.meta.length, before + 1);
+});
+
+await test("courier: no event id from the page -> the server makes one from the order; bad ids are not trusted", async () => {
+  const before = db.meta.length;
+  await postJson("/api/order/courier", { ...buyer, items: "44207858778230:1", city: "თბილისი", request_id: "meta-2", event_id: "evil id <script>" }, store);
+  assert.ok(await settle(() => db.meta.length === before + 1));
+  assert.equal(db.meta.at(-1).event_id, `organical_purchase_s${lastOrder().id}`);
+  assert.equal(db.meta.at(-1).user_data.fbp, undefined); // nothing given, nothing invented
 });
 
 await test("courier: refused from other sites and with bad data", async () => {
