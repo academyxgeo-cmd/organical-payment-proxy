@@ -522,7 +522,8 @@ await test("paid card order goes to the CRM once, with the same fields as a cour
   assert.equal(fields["შეკვეთის ნომერი"], order.name);
   assert.equal(fields["შეკვეთა"], "Product 44207858778230 - 1 bottle × 1 — 58.00 ₾ | Product 49519546400886 - 1 bottle × 2 — 134.00 ₾");
   assert.equal(fields["ჯამი"], "192.00 ₾");
-  assert.equal(fields["გადახდა"], "ბარათით ონლაინ — გადახდილია");
+  assert.equal(fields.payment, "online payment");
+  assert.equal(fields["გადახდა"], undefined);
   assert.equal(fields["წყარო"], "კალათა");
   assert.equal(fields["ქალაქი"], "ბათუმი");
   assert.equal(fields["მისამართი"], "ტესტის ქ. 1");
