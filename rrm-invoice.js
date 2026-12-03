@@ -84,7 +84,9 @@ export function readProductMap(json) {
 export function buildTakeOrder(order, { paymentMethod, productMap, isTbilisi, toLatin }) {
   const address = order.shipping_address || order.billing_address || {};
   const uId = `ORG-${order.order_number || String(order.name || "").replace(/\D/g, "") || order.id}`;
-  const { firstName, lastName } = splitName(`${address.first_name || ""} ${address.last_name || ""}`);
+  // "-" = no last name given (see NO_LAST_NAME in server.js)
+  const givenLast = String(address.last_name || "").trim() === "-" ? "" : address.last_name || "";
+  const { firstName, lastName } = splitName(`${address.first_name || ""} ${givenLast}`);
   const city = text(address.city, 100);
   const deliveryAmount = Number(
     order.total_shipping_price_set?.shop_money?.amount ??

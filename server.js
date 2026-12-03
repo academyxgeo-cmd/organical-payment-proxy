@@ -948,6 +948,9 @@ const RRM_INVOICE_RETRY_MS = Number(process.env.RRM_INVOICE_RETRY_MS || 3000);
 const RRM_PRODUCTS_FILE = process.env.RRM_PRODUCTS_FILE || path.join(APP_DIR, "rrm-products.json");
 
 const ORDER_TAG_CARD = "BOG Direct Checkout";
+// Courier forms on product pages and landings ask for one name field; when it is one word the Shopify address
+// still gets a last name (Shopify asks for one). RRM gets "" for it (rrm-invoice.js).
+const NO_LAST_NAME = "-";
 const ORDER_TAG_COURIER = "Courier (cash)";
 
 // Read on every order, so a new key in the file works without a restart.
@@ -1181,7 +1184,7 @@ async function createPendingShopifyOrder({
       note_attributes: noteAttributes.length ? noteAttributes : undefined,
       shipping_address: {
         first_name: firstName,
-        last_name: lastName,
+        last_name: lastName || NO_LAST_NAME,
         phone: normalizedPhone,
         address1,
         city,
@@ -1190,7 +1193,7 @@ async function createPendingShopifyOrder({
       },
       billing_address: {
         first_name: firstName,
-        last_name: lastName,
+        last_name: lastName || NO_LAST_NAME,
         phone: normalizedPhone,
         address1,
         city,
