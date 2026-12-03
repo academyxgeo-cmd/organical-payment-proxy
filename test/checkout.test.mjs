@@ -14,6 +14,7 @@ process.env.SHOPIFY_CLIENT_SECRET = "ssecret";
 process.env.META_PIXEL_ID = "111";
 process.env.META_ACCESS_TOKEN = "meta-token";
 process.env.RRM_RETRY_MS = "20";
+process.env.RRM_ORDER_URL = ""; // invoices off here: this file checks that everything else is unchanged
 
 const BASE = `http://127.0.0.1:${process.env.PORT}`;
 const realFetch = globalThis.fetch;
