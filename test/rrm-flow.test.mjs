@@ -305,12 +305,12 @@ await test("card: two callbacks at the same moment still give one invoice and on
   assert.equal(db.invoices.at(-1).data.order.deliveryPrice, 7);
 });
 
-await test("card abandoned: unpaid 35+ minutes -> cash invoice once; a fresh unpaid or cancelled one is left alone", async () => {
+await test("card abandoned: unpaid 3+ minutes -> cash invoice once; a fresh unpaid or cancelled one is left alone", async () => {
   await form("/checkout", { ...buyer, v: "1", source: "cart", items: "44207858778230:1", city: "თბილისი", client_total: "65.00" });
   const old = lastOrder(); // created 2026-12-02 in the fake: long expired
   await form("/checkout", { ...buyer, v: "1", source: "cart", items: "44207858778230:1", city: "თბილისი", client_total: "65.00" });
   const fresh = lastOrder();
-  fresh.createdAt = new Date(Date.now() - 10 * 60 * 1000).toISOString(); // 10 minutes ago: bank page still open
+  fresh.createdAt = new Date(Date.now() - 60 * 1000).toISOString(); // 1 minute ago: buyer may still be paying
   await form("/checkout", { ...buyer, v: "1", source: "cart", items: "44207858778230:1", city: "თბილისი", client_total: "65.00" });
   const cancelled = lastOrder();
   cancelled.cancelled = true;
@@ -336,6 +336,14 @@ await test("card abandoned: unpaid 35+ minutes -> cash invoice once; a fresh unp
   assert.ok(!db.invoices.slice(count).some((entry) => entry.data.order.uId === `ORG-${old.number}`));
   assert.equal(db.statuses.includes(`ORG-${old.number}`), false);
   fresh.cancelled = true; // keep it out of later tests
+
+  // the buyer still pays later: the same invoice is confirmed, no second one
+  const invoicesNow = db.invoices.length;
+  const bogId = [...db.bog.entries()].find(([, r]) => r.payload.external_order_id === `s${old.id}`)[0];
+  await callback(bogId);
+  assert.ok(await settle(() => old.tags.includes("RRM-PAID")));
+  assert.equal(db.invoices.length, invoicesNow);
+  assert.ok(db.statuses.includes(`ORG-${old.number}`));
 });
 
 await test("card: RRM down at the bank callback -> three tries, no tag, payment still marked in Shopify", async () => {
