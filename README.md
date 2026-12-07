@@ -67,7 +67,8 @@ On by default for organical.ge (`https://vitvli.com/process`, `https://vitvli.co
 
 | Order | Step 1 `Order:TakeOrganicOrder` | Step 2 `IOOrder:UpdateStatusFromOrganic` |
 |---|---|---|
-| Card (BOG), `POST /checkout` | right after the pending Shopify order is created, `paymentMethod: 0` (RRM holds it) | after the bank callback marks the order paid |
+| Card (BOG), `POST /checkout`, **paid** (v1.2.4) | from the bank callback, `paymentMethod: 0` ("online payment") | right after step 1 |
+| Card (BOG), **never paid** (v1.2.4) | 35 min after checkout (the bank page lives 30 min), found by a look every 5 min, `paymentMethod: 1` (cash, so an operator can call) | never |
 | Courier (cash), `POST /api/order/courier` (called by the theme) | right after the Shopify order is created, `paymentMethod: 1` | never |
 | Shopify's own checkout, webhook `orders/create` | when Shopify reports the order, `1` (or `0` + step 2 if it is already paid) | only when paid |
 
@@ -104,7 +105,7 @@ Store: `STORE_NAME` (Organical), `STORE_DOMAIN` (organical.ge), `STORE_LOGO_URL`
 `META_EVENT_ID_PREFIX` (`organical_purchase_`).
 
 Optional: `PORT` (3000), `HOST` (127.0.0.1, or 0.0.0.0 on Render), `TRUST_PROXY` (`loopback`),
-`SHIPPING_TBILISI` (7), `SHIPPING_OTHER` (9), `RRM_SOURCE_ID` (17 for organical.ge; empty = off), `RRM_API_BASE`, `RRM_ORDER_URL` / `RRM_STATUS_URL` (production for organical.ge; empty = invoices off), `RRM_PRODUCTS_FILE`, `META_GRAPH_VERSION`, `META_TEST_EVENT_CODE`, `TEST_ENDPOINTS_TOKEN`.
+`SHIPPING_TBILISI` (7), `SHIPPING_OTHER` (9), `RRM_SOURCE_ID` (17 for organical.ge; empty = off), `RRM_API_BASE`, `RRM_ORDER_URL` / `RRM_STATUS_URL` (production for organical.ge; empty = invoices off), `RRM_PRODUCTS_FILE`, `RRM_UNPAID_AFTER_MIN` (35), `RRM_UNPAID_SWEEP_MIN` (5; 0 = off, `GET /test-rrm-unpaid?token=` runs one look), `META_GRAPH_VERSION`, `META_TEST_EVENT_CODE`, `TEST_ENDPOINTS_TOKEN`.
 
 ## Security notes
 

@@ -947,6 +947,13 @@ const RRM_STATUS_URL = String(
 ).trim();
 const RRM_INVOICE_RETRY_MS = Number(process.env.RRM_INVOICE_RETRY_MS || 3000);
 const RRM_PRODUCTS_FILE = process.env.RRM_PRODUCTS_FILE || path.join(APP_DIR, "rrm-products.json");
+// Card orders (v1.2.4, owner 2026-12-07: "online payment" only for orders that were paid):
+// nothing goes to RRM at checkout. A paid order goes from the bank callback (paymentMethod 0, then confirmed).
+// An order still unpaid this long after checkout was abandoned (the bank's payment page lives 30 minutes, ttl 30)
+// and goes to RRM as a cash order (paymentMethod 1), so an operator can still call the buyer.
+const RRM_UNPAID_AFTER_MS = Number(process.env.RRM_UNPAID_AFTER_MIN || 35) * 60 * 1000;
+// How often the server looks for such orders (0 = never; /test-rrm-unpaid runs one look by hand).
+const RRM_UNPAID_SWEEP_MS = Number(process.env.RRM_UNPAID_SWEEP_MIN ?? 5) * 60 * 1000;
 
 const ORDER_TAG_CARD = "BOG Direct Checkout";
 // Courier forms on product pages and landings ask for one name field; when it is one word the Shopify address
@@ -1043,6 +1050,9 @@ async function createRrmInvoice(orderId, paymentMethod, knownOrder) {
 
     if (existing) return { status: "ok", invoice: existing[1], uId: uIdOf(), paid };
 
+    // A paid order is never sent as cash ("online payment" = paid).
+    if (paymentMethod === PAYMENT_CASH && order.financial_status === "paid") paymentMethod = PAYMENT_CARD;
+
     if (tags.includes("RRM-UNKNOWN")) {
       console.warn(`RRM INVOICE SKIPPED | ${label} | an earlier send got no answer: check RRM by hand`);
       return { status: "unknown", uId: uIdOf(), paid };
@@ -1131,6 +1141,51 @@ function confirmRrmPayment(orderId, knownOrder = null) {
     return { status: result.status };
   });
 }
+
+// Abandoned card orders -> RRM as cash orders (see RRM_UNPAID_AFTER_MS). Looks at card orders of the last 3 days
+// that are still unpaid, not cancelled and not yet in RRM (no RRM-* tag). Never throws. Returns the order names sent.
+let unpaidSweepRunning = false;
+async function sendAbandonedCardOrders(now = Date.now()) {
+  if (!RRM_ORDER_URL || unpaidSweepRunning) return [];
+  unpaidSweepRunning = true;
+  const sent = [];
+
+  try {
+    const since = new Date(now - 3 * 24 * 60 * 60 * 1000).toISOString();
+    const data = await shopifyGraphQL(
+      `query AbandonedCardOrders($query: String!) {
+        orders(first: 100, query: $query, sortKey: CREATED_AT, reverse: true) {
+          nodes { id name createdAt cancelledAt tags displayFinancialStatus }
+        }
+      }`,
+      { query: `tag:'${ORDER_TAG_CARD}' AND financial_status:pending AND created_at:>='${since}'` }
+    );
+
+    for (const node of data.orders?.nodes || []) {
+      const tags = Array.isArray(node.tags) ? node.tags : orderTagList(node);
+      if (!tags.includes(ORDER_TAG_CARD) || node.cancelledAt || node.displayFinancialStatus !== "PENDING") continue;
+      if (tags.some((tag) => tag.startsWith("RRM-"))) continue;
+      if (!(now - Date.parse(node.createdAt) >= RRM_UNPAID_AFTER_MS)) continue;
+
+      const orderId = String(node.id).split("/").pop();
+      const result = await ensureRrmInvoice(orderId, PAYMENT_CASH);
+      console.log(`RRM UNPAID CARD ORDER -> cash | ${node.name} | ${result.status}${result.invoice ? ` | invoice=${result.invoice}` : ""}`);
+      sent.push(node.name);
+    }
+  } catch (error) {
+    console.error(`RRM UNPAID CARD ORDERS NOT CHECKED | ${error.message}`);
+  } finally {
+    unpaidSweepRunning = false;
+  }
+
+  return sent;
+}
+
+// Runs one look for abandoned card orders by hand. Hidden without TEST_ENDPOINTS_TOKEN.
+app.get("/test-rrm-unpaid", async (req, res) => {
+  if (!hasValidTestToken(req)) return res.sendStatus(404);
+  res.json({ sent: await sendAbandonedCardOrders() });
+});
 
 function orderAmount(order) {
   const outstanding = Number(order.totalOutstandingSet?.shopMoney?.amount || 0);
@@ -1594,8 +1649,8 @@ app.post("/checkout", async (req, res) => {
 
     const numericOrderId = createdOrder.id;
 
-    // RRM invoice, held by RRM until the payment is confirmed (bank callback). Not waited for.
-    ensureRrmInvoice(numericOrderId, PAYMENT_CARD);
+    // RRM: nothing yet. Paid -> the bank callback sends it as a card order; never paid -> sendAbandonedCardOrders()
+    // sends it as a cash order once the bank's payment page has expired.
 
     const order = await getShopifyOrder(numericOrderId);
     const total = orderAmount(order);
@@ -2402,4 +2457,10 @@ app.get("/payment-failed", (req, res) => {
 
 app.listen(PORT, HOST, () => {
   console.log(`Server running on ${HOST}:${PORT}`);
+
+  if (RRM_ORDER_URL && RRM_UNPAID_SWEEP_MS > 0) {
+    const look = () => sendAbandonedCardOrders();
+    setTimeout(look, 60 * 1000).unref();
+    setInterval(look, RRM_UNPAID_SWEEP_MS).unref();
+  }
 });
