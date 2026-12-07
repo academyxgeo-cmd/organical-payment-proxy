@@ -35,6 +35,8 @@ process.env.RRM_ORDER_URL = "https://rrm.test/process";
 process.env.RRM_STATUS_URL = "https://rrm.test/api/process";
 process.env.RRM_INVOICE_RETRY_MS = "5";
 process.env.RRM_PRODUCTS_FILE = productsFile;
+process.env.RRM_UNPAID_SWEEP_MIN = "0"; // the tests run the look for abandoned card orders themselves
+process.env.TEST_ENDPOINTS_TOKEN = "test-token-0123456789";
 
 const BASE = `http://127.0.0.1:${process.env.PORT}`;
 const realFetch = globalThis.fetch;
@@ -43,7 +45,7 @@ const realFetch = globalThis.fetch;
 const PRICES = { 44207858778230: 58, 44208420847734: 69.99, 49078691725430: 147, 49519546400886: 67 };
 const db = {
   orders: new Map(), nextOrder: 8000000000001, bog: new Map(), nextBog: 1,
-  invoices: [], statuses: [], nextInvoice: 500, rrmMode: "ok", rrmCalls: 0, meta: [],
+  invoices: [], statuses: [], nextInvoice: 500, rrmMode: "ok", rrmCalls: 0, meta: [], sweepQueries: [],
 };
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
@@ -132,6 +134,15 @@ globalThis.fetch = async (input, init = {}) => {
   if (url.endsWith("/graphql.json")) {
     const { query, variables } = JSON.parse(init.body);
     if (/\b(variant|product)\s*\{/.test(query)) return json({ errors: [{ message: "read_products needed" }] });
+    if (query.includes("AbandonedCardOrders")) {
+      db.sweepQueries.push(variables.query);
+      const nodes = [...db.orders.values()].reverse().map((order) => ({
+        id: `gid://shopify/Order/${order.id}`, name: order.name, createdAt: order.createdAt || "2026-12-02T13:45:00Z",
+        cancelledAt: order.cancelled ? "2026-12-02T14:00:00Z" : null, tags: [...order.tags],
+        displayFinancialStatus: order.paid ? "PAID" : "PENDING",
+      }));
+      return json({ data: { orders: { nodes } } });
+    }
     if (query.includes("tagsAdd")) {
       const order = db.orders.get(variables.id.split("/").pop());
       for (const tag of variables.tags) if (!order.tags.includes(tag)) order.tags.push(tag);
@@ -220,6 +231,7 @@ const settle = async (check, ms = 2000) => {
 const quiet = () => new Promise((r) => setTimeout(r, 150));
 const buyer = { first_name: "ნინო", last_name: "ბერიძე", phone: "555123456", email: "", address1: "ჭავჭავაძის 12 #4" };
 const store = { Origin: "https://organical.ge" };
+const sweep = async () => (await realFetch(`${BASE}/test-rrm-unpaid?token=${process.env.TEST_ENDPOINTS_TOKEN}`)).json();
 
 let passed = 0;
 async function test(name, fn) {
@@ -234,14 +246,22 @@ async function test(name, fn) {
 }
 
 // ---- tests -----------------------------------------------------------------
-await test("card: invoice on hold at checkout, confirmed once after the bank, tags on the order", async () => {
+await test("card: nothing sent to RRM at checkout; after the bank -> card invoice, confirmed once, tags on the order", async () => {
+  const before = db.invoices.length;
   const res = await form("/checkout", { ...buyer, v: "1", source: "cart", items: "44207858778230:2,44208420847734:1", city: "ბათუმი", client_total: "194.99" });
   assert.equal(res.status, 302);
   const order = lastOrder();
-  assert.ok(await settle(() => db.invoices.length === 1));
-  const { data, city, paid } = db.invoices[0];
+  await quiet();
+  assert.equal(db.invoices.length, before); // not paid yet: nothing in RRM
+  assert.ok(!order.tags.some((t) => t.startsWith("RRM-")));
+
+  const [bogId] = lastBog();
+  assert.equal((await callback(bogId)).status, 200);
+  assert.ok(await settle(() => order.tags.includes("RRM-PAID")));
+  assert.equal(db.invoices.length, before + 1);
+  const { data, city, paid } = db.invoices.at(-1);
   assert.equal(city, "batumi");
-  assert.equal(paid, false);
+  assert.equal(paid, true);
   assert.deepEqual(data.order, {
     uId: `ORG-${order.number}`, createDate: "2026-12-02T17:45:00", endDate: "2026-12-02T17:45:00", paymentMethod: 0,
     firstName: "ნინო", lastName: "ბერიძე", email: "", phone: "555123456", address1: "ჭავჭავაძის 12 #4", city: "ბათუმი",
@@ -251,75 +271,102 @@ await test("card: invoice on hold at checkout, confirmed once after the bank, ta
     { productKey: "collagen-90", qty: 2, orderPrice: 58 },
     { productKey: "omega-150", qty: 1, orderPrice: 69.99 },
   ]);
-  assert.ok(await settle(() => order.tags.includes("RRM-500")));
-  assert.equal(db.statuses.length, 0); // nothing confirmed before the bank
-
-  const [bogId] = lastBog();
-  assert.equal((await callback(bogId)).status, 200);
-  assert.ok(await settle(() => order.tags.includes("RRM-PAID")));
-  assert.deepEqual(db.statuses, [`ORG-${order.number}`]);
-  assert.equal(db.invoices[0].paid, true);
+  assert.ok(order.tags.some((t) => /^RRM-\d+$/.test(t)));
+  assert.deepEqual(db.statuses.slice(-1), [`ORG-${order.number}`]);
 
   // the bank repeats its callback: nothing more is sent
   const calls = db.rrmCalls;
+  const statuses = db.statuses.length;
   assert.equal((await callback(bogId)).status, 200);
   await quiet();
   assert.equal(db.rrmCalls, calls);
-  assert.equal(db.statuses.length, 1);
-  assert.equal(db.invoices.length, 1);
+  assert.equal(db.statuses.length, statuses);
+  assert.equal(db.invoices.length, before + 1);
+
+  // a paid order is never picked up as abandoned
+  await sweep();
+  await quiet();
+  assert.equal(db.invoices.length, before + 1);
 });
 
 await test("card: two callbacks at the same moment still give one invoice and one confirmation", async () => {
   await form("/checkout", { ...buyer, v: "1", source: "buy_now", items: "44207858778230:1", city: "თბილისი", client_total: "65.00" });
   const order = lastOrder();
-  assert.ok(await settle(() => order.tags.some((t) => /^RRM-\d+$/.test(t))));
   const invoices = db.invoices.length;
   const statuses = db.statuses.length;
   const [bogId] = lastBog();
   await Promise.all([callback(bogId), callback(bogId), callback(bogId)]);
   assert.ok(await settle(() => order.tags.includes("RRM-PAID")));
   await quiet();
-  assert.equal(db.invoices.length, invoices);
+  assert.equal(db.invoices.length, invoices + 1);
   assert.equal(db.statuses.length, statuses + 1);
+  assert.equal(db.invoices.at(-1).data.order.paymentMethod, 0);
   assert.equal(db.invoices.at(-1).city, "tbilisi");
   assert.equal(db.invoices.at(-1).data.order.deliveryPrice, 7);
 });
 
-await test("card: RRM down at checkout -> the bank callback creates the invoice and confirms it", async () => {
+await test("card abandoned: unpaid 35+ minutes -> cash invoice once; a fresh unpaid or cancelled one is left alone", async () => {
+  await form("/checkout", { ...buyer, v: "1", source: "cart", items: "44207858778230:1", city: "თბილისი", client_total: "65.00" });
+  const old = lastOrder(); // created 2026-12-02 in the fake: long expired
+  await form("/checkout", { ...buyer, v: "1", source: "cart", items: "44207858778230:1", city: "თბილისი", client_total: "65.00" });
+  const fresh = lastOrder();
+  fresh.createdAt = new Date(Date.now() - 10 * 60 * 1000).toISOString(); // 10 minutes ago: bank page still open
+  await form("/checkout", { ...buyer, v: "1", source: "cart", items: "44207858778230:1", city: "თბილისი", client_total: "65.00" });
+  const cancelled = lastOrder();
+  cancelled.cancelled = true;
+
+  const before = db.invoices.length;
+  const result = await sweep();
+  assert.ok(result.sent.includes(old.name));
+  assert.ok(!result.sent.includes(fresh.name));
+  assert.ok(!result.sent.includes(cancelled.name));
+  assert.match(db.sweepQueries.at(-1), /^tag:'BOG Direct Checkout' AND financial_status:pending AND created_at:>='/);
+  assert.ok(await settle(() => old.tags.some((t) => /^RRM-\d+$/.test(t))));
+  const sentNow = db.invoices.slice(before);
+  const mine = sentNow.find((entry) => entry.data.order.uId === `ORG-${old.number}`);
+  assert.equal(mine.data.order.paymentMethod, 1); // cash: never paid
+  assert.equal(mine.paid, false);
+  assert.ok(!sentNow.some((entry) => entry.data.order.uId === `ORG-${fresh.number}`));
+  assert.ok(!sentNow.some((entry) => entry.data.order.uId === `ORG-${cancelled.number}`));
+
+  // looked at again: not sent twice
+  const count = db.invoices.length;
+  await sweep();
+  await quiet();
+  assert.ok(!db.invoices.slice(count).some((entry) => entry.data.order.uId === `ORG-${old.number}`));
+  assert.equal(db.statuses.includes(`ORG-${old.number}`), false);
+  fresh.cancelled = true; // keep it out of later tests
+});
+
+await test("card: RRM down at the bank callback -> three tries, no tag, payment still marked in Shopify", async () => {
   db.rrmMode = "down";
   try {
-    const calls = db.rrmCalls;
     await form("/checkout", { ...buyer, v: "1", source: "cart", items: "44207858778230:1", city: "თბილისი", client_total: "65.00" });
     const order = lastOrder();
+    const calls = db.rrmCalls;
+    const [bogId] = lastBog();
+    await callback(bogId);
+    assert.ok(await settle(() => order.paid));
     assert.ok(await settle(() => db.rrmCalls === calls + 3)); // three tries, then it stops
     await quiet();
     assert.ok(!order.tags.some((t) => t.startsWith("RRM-")));
-
-    db.rrmMode = "ok";
-    const before = db.invoices.length;
-    const [bogId] = lastBog();
-    await callback(bogId);
-    assert.ok(await settle(() => order.tags.includes("RRM-PAID")));
-    assert.equal(db.invoices.length, before + 1);
-    assert.equal(db.invoices.at(-1).data.order.paymentMethod, 0);
-    assert.equal(db.invoices.at(-1).paid, true);
   } finally {
     db.rrmMode = "ok";
   }
 });
 
-await test("timeout: marked RRM-UNKNOWN, never sent again, payment not confirmed automatically", async () => {
+await test("timeout at the bank callback: marked RRM-UNKNOWN, never sent again, payment not confirmed automatically", async () => {
   db.rrmMode = "timeout";
   try {
     await form("/checkout", { ...buyer, v: "1", source: "cart", items: "44207858778230:1", city: "თბილისი", client_total: "65.00" });
     const order = lastOrder();
-    assert.ok(await settle(() => order.tags.includes("RRM-UNKNOWN")));
-    const calls = db.rrmCalls;
-    db.rrmMode = "ok";
-    const [bogId] = lastBog();
     const statuses = db.statuses.length;
+    const [bogId] = lastBog();
     await callback(bogId);
-    assert.ok(await settle(() => order.paid));
+    assert.ok(await settle(() => order.tags.includes("RRM-UNKNOWN")));
+    db.rrmMode = "ok";
+    const calls = db.rrmCalls;
+    await callback(bogId);
     await quiet();
     assert.equal(db.rrmCalls, calls);
     assert.equal(db.statuses.length, statuses);
@@ -333,10 +380,10 @@ await test("a product without an RRM key: nothing sent, order tagged RRM-NO-KEY,
   const res = await form("/checkout", { ...buyer, v: "1", source: "cart", items: "44207858778230:1,49519546400886:1", city: "თბილისი", client_total: "132.00" });
   assert.equal(res.status, 302);
   const order = lastOrder();
-  assert.ok(await settle(() => order.tags.includes("RRM-NO-KEY")));
   const [bogId] = lastBog();
   await callback(bogId);
   assert.ok(await settle(() => order.paid));
+  assert.ok(await settle(() => order.tags.includes("RRM-NO-KEY")));
   await quiet();
   assert.equal(db.invoices.length, invoices);
 });
