@@ -949,11 +949,13 @@ const RRM_INVOICE_RETRY_MS = Number(process.env.RRM_INVOICE_RETRY_MS || 3000);
 const RRM_PRODUCTS_FILE = process.env.RRM_PRODUCTS_FILE || path.join(APP_DIR, "rrm-products.json");
 // Card orders (v1.2.4, owner 2026-12-07: "online payment" only for orders that were paid):
 // nothing goes to RRM at checkout. A paid order goes from the bank callback (paymentMethod 0, then confirmed).
-// An order still unpaid this long after checkout was abandoned (the bank's payment page lives 30 minutes, ttl 30)
-// and goes to RRM as a cash order (paymentMethod 1), so an operator can still call the buyer.
-const RRM_UNPAID_AFTER_MS = Number(process.env.RRM_UNPAID_AFTER_MIN || 35) * 60 * 1000;
+// An order still unpaid this long after checkout counts as abandoned and goes to RRM as a cash order
+// (paymentMethod 1), so an operator can call the buyer at once (owner 2026-12-07: 3 minutes).
+// A buyer who still pays later (the bank page lives 30 minutes) keeps that invoice: the bank callback then
+// confirms it as paid (UpdateStatusFromOrganic), no second invoice.
+const RRM_UNPAID_AFTER_MS = Number(process.env.RRM_UNPAID_AFTER_MIN || 3) * 60 * 1000;
 // How often the server looks for such orders (0 = never; /test-rrm-unpaid runs one look by hand).
-const RRM_UNPAID_SWEEP_MS = Number(process.env.RRM_UNPAID_SWEEP_MIN ?? 5) * 60 * 1000;
+const RRM_UNPAID_SWEEP_MS = Number(process.env.RRM_UNPAID_SWEEP_MIN ?? 1) * 60 * 1000;
 
 const ORDER_TAG_CARD = "BOG Direct Checkout";
 // Courier forms on product pages and landings ask for one name field; when it is one word the Shopify address
@@ -1649,8 +1651,8 @@ app.post("/checkout", async (req, res) => {
 
     const numericOrderId = createdOrder.id;
 
-    // RRM: nothing yet. Paid -> the bank callback sends it as a card order; never paid -> sendAbandonedCardOrders()
-    // sends it as a cash order once the bank's payment page has expired.
+    // RRM: nothing yet. Paid -> the bank callback sends it as a card order; still unpaid after RRM_UNPAID_AFTER_MS ->
+    // sendAbandonedCardOrders() sends it as a cash order.
 
     const order = await getShopifyOrder(numericOrderId);
     const total = orderAmount(order);

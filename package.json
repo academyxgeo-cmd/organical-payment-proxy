@@ -1,6 +1,6 @@
 {
   "name": "organical-bog-payment",
-  "version": "1.2.4",
+  "version": "1.2.5",
   "description": "Organical.ge BOG direct checkout bridge for Shopify",
   "main": "server.js",
   "type": "module",
