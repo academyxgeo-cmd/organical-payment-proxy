@@ -59,6 +59,7 @@ that is what Meta's "Event Match Quality" score measures.
   callbacks never duplicate a lead.
 - It runs in the background with 3 tries; a CRM that is down cannot delay or fail a payment. Log lines: `RRM LEAD SENT` / `RRM LEAD FAILED`.
 - Unpaid attempts (buyer left the bank page) are NOT sent.
+- v1.2.6: the lead carries what was bought, like the theme's courier leads: `formName` `organical-<handle>` of the first product (RRM gives a lead its product by its form: RRM -> Forms -> assign product once), `message` "აშვაგანდა — 2 ფლაკონი | …", fields `product`, `quantity` (bottles), `productKey` (Shopify product id). From the order's `og_items` + `rrm-products.json`; unknown -> `card-payment` as before.
 
 ## RRM invoices (v1.2)
 

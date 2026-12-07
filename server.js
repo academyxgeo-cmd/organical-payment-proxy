@@ -817,6 +817,27 @@ function gelText(amount) {
   return `${(Math.round(Number(amount || 0) * 100) / 100).toFixed(2)} ₾`;
 }
 
+// Bought items [{ variantId, quantity }] -> [{ name, handle, key, bottles }] from rrm-products.json (the same table
+// the invoice uses; title "აშვაგანდა — 2 ფლაკონი · …" -> name "აშვაგანდა"). Unknown variants are left out.
+function rrmBoughtProducts(items) {
+  let variants = {};
+  try {
+    variants = JSON.parse(fs.readFileSync(RRM_PRODUCTS_FILE, "utf8")).variants || {};
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const item of items || []) {
+    const entry = variants[String(item.variantId)];
+    if (!entry) continue;
+    const quantity = Math.max(1, Math.floor(Number(item.quantity) || 1));
+    const name = String(entry.title || entry.handle || "").split(" — ")[0].trim();
+    const perItem = Math.max(1, Math.floor(Number(entry.bottles ?? entry.units ?? 1)) || 1);
+    out.push({ name, handle: String(entry.handle || ""), key: String(entry.key || ""), bottles: perItem * quantity });
+  }
+  return out;
+}
+
 function buildRrmOrderLead({
   orderId,
   orderName = "",
@@ -831,8 +852,16 @@ function buildRrmOrderLead({
   total = 0,
   source = "",
   pageUrl = "",
+  items = [],
 }) {
   const subtotal = lines.reduce((sum, line) => sum + line.price * line.quantity, 0);
+  // Product and quantity for RRM (v1.2.6, same as the theme's og-rrm-product for courier leads): RRM gives a lead
+  // its product by the lead's FORM, so the form name is per product ("organical-<handle>" of the first product,
+  // RRM -> Forms -> assign product once), and the comment says what was bought.
+  const bought = rrmBoughtProducts(items);
+  const boughtText = bought.length
+    ? bought.map((p) => `${p.name} — ${p.bottles} ფლაკონი`).join(" | ")
+    : lines.map((line) => `${line.title} × ${line.quantity}`).join(" | ");
   const sourceText =
     source === "cart" ? "კალათა" : source === "buy_now" ? "პროდუქტის გვერდი" : "გადახდის გვერდი";
 
@@ -853,6 +882,9 @@ function buildRrmOrderLead({
     ["მისამართი", address1],
     ["მიწოდება", gelText(shippingAmount)],
     ["სულ მიწოდებით", gelText(total)],
+    ["product", boughtText],
+    ["quantity", bought.length ? String(bought.reduce((sum, p) => sum + p.bottles, 0)) : ""],
+    ["productKey", bought[0]?.key || ""],
     ["page", pageUrl || STORE_URL],
   ]
     .filter(([, value]) => String(value || "").trim())
@@ -862,12 +894,12 @@ function buildRrmOrderLead({
     sourceId: Number(RRM_SOURCE_ID) || RRM_SOURCE_ID,
     // Always the same for one order: a repeated bank callback can never create a second lead.
     id: crypto.createHash("md5").update(`${STORE_DOMAIN}:order:${orderId}`).digest("hex"),
-    formName: "card-payment",
+    formName: bought[0]?.handle ? `organical-${bought[0].handle}` : "card-payment",
     createdAt: new Date().toISOString(),
     firstName: [firstName, lastName].filter(Boolean).join(" "),
     email: email || "",
     phone: phone || "",
-    message: "",
+    message: boughtText.slice(0, 1000),
     fields,
   };
 }
@@ -2171,6 +2203,7 @@ app.post("/api/bog/callback", async (req, res) => {
         total: value,
         source: orderAttribute(extras, "og_source"),
         pageUrl: orderAttribute(extras, "og_url"),
+        items: boughtItems,
       });
     }
 
