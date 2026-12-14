@@ -31,6 +31,7 @@ process.env.SHOPIFY_CLIENT_SECRET = "ssecret";
 process.env.META_PIXEL_ID = "111";
 process.env.META_ACCESS_TOKEN = "meta-token";
 process.env.RRM_SOURCE_ID = ""; // leads off: this file is about invoices
+process.env.RRM_CASH_INVOICES = "1"; // the old behaviour (cash orders as RRM invoices); v1.2.8 default: test/rrm-cash-lead.test.mjs
 process.env.RRM_ORDER_URL = "https://rrm.test/process";
 process.env.RRM_STATUS_URL = "https://rrm.test/api/process";
 process.env.RRM_INVOICE_RETRY_MS = "5";
