@@ -47,6 +47,8 @@ that is what Meta's "Event Match Quality" score measures.
 
 ## RRM / CRM leads (v1.1.3)
 
+> v1.2.9: a paid card order no longer gets a lead (RRM invoice only); `RRM_PAID_LEADS=1` turns the card-order lead below back on. Unpaid orders: see "Cash orders as RRM leads".
+
 | Order | Who tells RRM | When |
 |---|---|---|
 | Courier / contact forms | storefront theme (`snippets/rrm-contact-forwarder.liquid`) | when the form is sent |
@@ -82,9 +84,9 @@ Owner, 2026-12-14: RRM must see unpaid (cash) orders as **leads**, not orders. B
 | Courier (cash) order from a storefront form | lead from the storefront form only (theme `og-rrm-product`: product, variant, quantity, amount); the Shopify order is still made, no `Order:TakeOrganicOrder` |
 | Unpaid Shopify checkout order (webhook) | one lead from this server, payment `cash`, order tag `RRM-LEAD` |
 | Card order still unpaid after `RRM_UNPAID_AFTER_MIN` | one lead from this server, payment `cash`, tag `RRM-LEAD`; if the buyer pays later: card invoice + confirmation |
-| Paid card order | invoice + confirmation + lead `online payment` (unchanged) |
+| Paid card order | **invoice + confirmation only** (v1.2.9: no lead; `RRM_PAID_LEADS=1` brings the lead back) |
 
-Server leads (paid and cash) also carry at the top level: `productKey`, `quantity` (bottles), `amount`, `subtotal`, `deliveryFee`, `city`, `currency`, `items[]` (`productKey`, `productId`, `variantId`, `handle`, `name`, `packages`, `bottles`, `unitPrice`, `lineTotal`). `RRM_CASH_INVOICES=1` brings back cash invoices. Log lines: `RRM LEAD SENT | #1080 | cash | …`, `RRM UNPAID CARD ORDER -> cash lead | …`.
+Server leads also carry at the top level: `productKey`, `quantity` (bottles), `amount`, `subtotal`, `deliveryFee`, `city`, `currency`, `items[]` (`productKey`, `productId`, `variantId`, `handle`, `name`, `packages`, `bottles`, `unitPrice`, `lineTotal`). `RRM_CASH_INVOICES=1` brings back cash invoices. Log lines: `RRM LEAD SENT | #1080 | cash | …`, `RRM UNPAID CARD ORDER -> cash lead | …`.
 
 ## RRM invoices (v1.2)
 

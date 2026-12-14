@@ -1027,9 +1027,12 @@ const RRM_UNPAID_SWEEP_MS = Number(process.env.RRM_UNPAID_SWEEP_MIN ?? 1) * 60 *
 // for cash orders, RRM must see them as leads). Off by default: no Order:TakeOrganicOrder for a courier order, an
 // unpaid Shopify checkout order or an abandoned card order. Courier orders already reach RRM as a lead from the
 // storefront form (full product data, theme og-rrm-product); the other two get a lead from here (payment "cash",
-// tag RRM-LEAD). A paid card order still gets its invoice + payment confirmation + lead as before.
+// tag RRM-LEAD). A paid card order gets its invoice + payment confirmation (no lead since v1.2.9, RRM_PAID_LEADS).
 // RRM_CASH_INVOICES=1 brings back the old behaviour (cash invoices).
 const RRM_CASH_INVOICES = /^(1|true|yes|on)$/i.test(String(process.env.RRM_CASH_INVOICES || "").trim());
+// Paid orders -> RRM INVOICE only (v1.2.9, owner 2026-12-14: "abandoned checkouts only as leads, paid orders only as
+// invoices"). The lead a paid card order used to get as well (v1.1.3-v1.2.8) is off by default; RRM_PAID_LEADS=1 = on.
+const RRM_PAID_LEADS = /^(1|true|yes|on)$/i.test(String(process.env.RRM_PAID_LEADS || "").trim());
 
 const ORDER_TAG_CARD = "BOG Direct Checkout";
 // Courier forms on product pages and landings ask for one name field; when it is one word the Shopify address
@@ -2360,8 +2363,8 @@ app.post("/api/bog/callback", async (req, res) => {
     const clientInfo = orderClientInfo.get(String(numericOrderId)) || {};
     const person = clientInfo.firstName ? clientInfo : await getShopifyOrderPerson(numericOrderId);
 
-    // The CRM gets the paid order too. Started here and not waited for (see sendRrmOrderLead).
-    if (RRM_SOURCE_ID && !rrmSentOrders.has(String(numericOrderId))) {
+    // Only with RRM_PAID_LEADS=1 (v1.2.9): the CRM gets the paid order as a lead too. Not waited for (see sendRrmOrderLead).
+    if (RRM_PAID_LEADS && RRM_SOURCE_ID && !rrmSentOrders.has(String(numericOrderId))) {
       const namedLines = await getShopifyOrderLineNames(numericOrderId);
 
       sendRrmOrderLead({
