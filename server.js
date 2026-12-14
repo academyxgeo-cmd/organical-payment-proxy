@@ -1215,6 +1215,86 @@ async function sendAbandonedCardOrders(now = Date.now()) {
   return sent;
 }
 
+// ---- SMS to the buyer (v1.2.7, smsoffice.ge, same provider and sender as the old site) ----
+// Off until SMSOFFICE_API_KEY is set on the server (never in the repository). One SMS per order: the order gets
+// the tag SMS-SENT, so a repeated bank callback or webhook sends nothing more. Never throws, never waited for:
+// an SMS service that is down cannot delay or fail an order.
+const SMSOFFICE_API_KEY = String(process.env.SMSOFFICE_API_KEY || "").trim();
+const SMS_SENDER = String(process.env.SMS_SENDER || "ORGANICAL").trim();
+const SMSOFFICE_URL = String(process.env.SMSOFFICE_URL || "https://smsoffice.ge/api/v2/send/").trim();
+const SMS_TEXTS = {
+  // courier (cash) order or an unpaid Shopify checkout order
+  received: (name) => `Organical: შეკვეთა ${name} მიღებულია. ოპერატორი მალე დაგიკავშირდებათ.`,
+  // card payment confirmed by the bank
+  paid: (name) => `Organical: გადახდა მიღებულია, შეკვეთა ${name}. მიწოდება 1-3 დღეში.`,
+};
+const smsJobs = new Map();
+
+// "+995 555 12-34-56" / "555123456" -> "995555123456"; anything that is not a Georgian mobile -> "".
+function smsPhone(phone) {
+  let digits = String(phone || "").replace(/\D/g, "");
+  if (digits.length === 12 && digits.startsWith("995")) digits = digits.slice(3);
+  return /^5\d{8}$/.test(digits) ? `995${digits}` : "";
+}
+
+function sendOrderSms(orderId, kind, knownOrder = null) {
+  if (!SMSOFFICE_API_KEY || !SMS_TEXTS[kind]) return Promise.resolve({ status: "off" });
+  return once(smsJobs, String(orderId), async () => {
+    let label = `order ${orderId}`;
+    try {
+      const order = await getOrderRest(orderId).catch((error) => {
+        if (!knownOrder) throw error;
+        return knownOrder;
+      });
+      label = order.name || label;
+      if (orderTagList(order).includes("SMS-SENT")) return { status: "already" };
+
+      const address = order.shipping_address || order.billing_address || {};
+      const destination = smsPhone(order.phone || address.phone || order.customer?.phone);
+      if (!destination) {
+        console.warn(`SMS NOT SENT | ${label} | no Georgian mobile number on the order`);
+        return { status: "no-phone" };
+      }
+
+      const content = SMS_TEXTS[kind](order.name || `#${order.order_number || ""}`);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10000);
+      let answer;
+      try {
+        const response = await fetch(SMSOFFICE_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded; charset=utf-8" },
+          body: new URLSearchParams({
+            key: SMSOFFICE_API_KEY,
+            destination,
+            sender: SMS_SENDER,
+            content,
+            // smsoffice: max 20 characters; lets the delivery status be checked later
+            reference: `ORG-${order.order_number || String(order.name || "").replace(/\D/g, "")}`.slice(0, 20),
+          }).toString(),
+          signal: controller.signal,
+        });
+        answer = await response.json().catch(() => ({}));
+      } finally {
+        clearTimeout(timer);
+      }
+
+      const masked = `${destination.slice(0, 6)}***${destination.slice(-2)}`;
+      if (answer?.Success === true || answer?.ErrorCode === 0) {
+        console.log(`SMS SENT | ${label} | ${kind} | ${masked}`);
+        await addOrderTags(order.id || orderId, ["SMS-SENT"]);
+        return { status: "ok" };
+      }
+      // smsoffice codes: 20 no balance, 75 number on the STOP list, 80 wrong key, 120 API not enabled, 150 unknown sender
+      console.error(`SMS FAILED | ${label} | ${kind} | ${masked} | code=${answer?.ErrorCode ?? "?"} ${String(answer?.Message || "").slice(0, 120)}`);
+      return { status: "failed", code: answer?.ErrorCode };
+    } catch (error) {
+      console.error(`SMS FAILED | ${label} | ${kind} | ${error?.name === "AbortError" ? "timeout" : error.message}`);
+      return { status: "failed" };
+    }
+  });
+}
+
 // Runs one look for abandoned card orders by hand. Hidden without TEST_ENDPOINTS_TOKEN.
 app.get("/test-rrm-unpaid", async (req, res) => {
   if (!hasValidTestToken(req)) return res.sendStatus(404);
@@ -2152,6 +2232,7 @@ app.post("/api/bog/callback", async (req, res) => {
 
     // RRM: release the invoice for delivery (creates it first if step 1 never got through).
     confirmRrmPayment(numericOrderId);
+    sendOrderSms(numericOrderId, "paid");
 
     const money = shopifyOrder.currentTotalPriceSet?.shopMoney;
 
@@ -2324,6 +2405,7 @@ app.post("/api/order/courier", async (req, res) => {
       );
 
       ensureRrmInvoice(created.id, PAYMENT_CASH, order);
+      sendOrderSms(created.id, "received", order);
       sendCourierPurchase({
         order,
         eventId: metaIds.eventId || `${META_EVENT_ID_PREFIX}s${created.id}`,
@@ -2451,6 +2533,7 @@ app.post("/api/shopify/orders-create", (req, res) => {
 
   if (paid) confirmRrmPayment(order.id, order);
   else ensureRrmInvoice(order.id, PAYMENT_CASH, order);
+  sendOrderSms(order.id, paid ? "paid" : "received", order);
 });
 
 // Shows (and creates when missing) the orders/create webhook of this app. Hidden without TEST_ENDPOINTS_TOKEN.

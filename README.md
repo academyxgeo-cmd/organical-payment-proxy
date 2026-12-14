@@ -61,6 +61,18 @@ that is what Meta's "Event Match Quality" score measures.
 - Unpaid attempts (buyer left the bank page) are NOT sent.
 - v1.2.6: the lead carries what was bought, like the theme's courier leads: `formName` `organical-<handle>` of the first product (RRM gives a lead its product by its form: RRM -> Forms -> assign product once), `message` "აშვაგანდა — 2 ფლაკონი | …", fields `product`, `quantity` (bottles), `productKey` (Shopify product id). From the order's `og_items` + `rrm-products.json`; unknown -> `card-payment` as before.
 
+## SMS to the buyer (v1.2.7, smsoffice.ge)
+
+Off until `SMSOFFICE_API_KEY` is set (smsoffice.ge -> profile -> Integration; enable API use there). Sender `SMS_SENDER` (default `ORGANICAL`, the old site's sender).
+
+| When | Text |
+|---|---|
+| Courier order created, or an unpaid Shopify checkout order | `Organical: შეკვეთა #1080 მიღებულია. ოპერატორი მალე დაგიკავშირდებათ.` |
+| Card payment confirmed by the bank (or a paid Shopify checkout order) | `Organical: გადახდა მიღებულია, შეკვეთა #1080. მიწოდება 1-3 დღეში.` |
+| Abandoned card order | nothing |
+
+`POST https://smsoffice.ge/api/v2/send/` (form: key, destination `995XXXXXXXXX`, sender, content, reference `ORG-<n>`). One SMS per order (order tag `SMS-SENT`); never delays or fails an order. Log lines: `SMS SENT | #1080 | received | 995555***56`, `SMS FAILED | … | code=20` (20 no balance, 75 STOP list, 80 wrong key, 120 API not enabled, 150 unknown sender).
+
 ## RRM invoices (v1.2)
 
 Every order is also created as an **invoice** in RRM (contract from RRM, do not change it; code: `rrm-invoice.js`).
