@@ -1,5 +1,5 @@
 // Offline test of v1.2.8 (default): unpaid / cash orders go to RRM as LEADS (payment "cash"), never as RRM orders
-// (no Order:TakeOrganicOrder). Paid card orders keep invoice + confirmation + lead. Everything outside is a fake.
+// (no Order:TakeOrganicOrder). Paid orders: RRM invoice + confirmation only, no lead (v1.2.9). Everything outside is a fake.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -361,25 +361,29 @@ await test("card abandoned: unpaid 3+ minutes -> one cash LEAD (tag RRM-LEAD), n
   assert.equal(db.leads.length, leads);
   fresh.cancelled = true;
 
-  // the buyer still pays: now (and only now) an RRM order is made, as card, and confirmed
+  // the buyer still pays: now (and only now) an RRM order is made, as card, and confirmed; no second lead
   const bogId = [...db.bog.entries()].find(([, r]) => r.payload.external_order_id === `s${old.id}`)[0];
   await callback(bogId);
   assert.ok(await settle(() => old.tags.includes("RRM-PAID")));
   assert.equal(db.invoices.at(-1).data.order.uId, `ORG-${old.number}`);
   assert.equal(db.invoices.at(-1).data.order.paymentMethod, 0);
+  await quiet();
+  assert.equal(db.leads.length, leads);
 });
 
-await test("card paid at once: invoice + confirmation + lead with 'online payment' (as before)", async () => {
+await test("card paid at once: RRM INVOICE only (confirmed), no lead (v1.2.9)", async () => {
+  const leads = db.leads.length;
   await form("/checkout", { ...buyer, v: "1", source: "buy_now", items: "44207858778230:1", city: "თბილისი", client_total: "65.00" });
   const order = lastOrder();
   const [bogId] = lastBog();
   await callback(bogId);
+  await callback(bogId);
   assert.ok(await settle(() => order.tags.includes("RRM-PAID")));
-  assert.ok(await settle(() => Boolean(leadOf(order))));
-  const lead = leadOf(order);
-  assert.equal(field(lead, "payment"), "online payment");
-  assert.equal(lead.productKey, "collagen-90");
-  assert.equal(lead.items[0].variantId, "44207858778230");
+  await quiet();
+  assert.equal(db.invoices.at(-1).data.order.uId, `ORG-${order.number}`);
+  assert.equal(db.invoices.at(-1).data.order.paymentMethod, 0);
+  assert.equal(db.leads.length, leads);
+  assert.equal(leadOf(order), undefined);
   assert.ok(!order.tags.includes("RRM-LEAD"));
 });
 
