@@ -833,7 +833,14 @@ function rrmBoughtProducts(items) {
     const quantity = Math.max(1, Math.floor(Number(item.quantity) || 1));
     const name = String(entry.title || entry.handle || "").split(" — ")[0].trim();
     const perItem = Math.max(1, Math.floor(Number(entry.bottles ?? entry.units ?? 1)) || 1);
-    out.push({ name, handle: String(entry.handle || ""), key: String(entry.key || ""), bottles: perItem * quantity });
+    out.push({
+      name,
+      handle: String(entry.handle || ""),
+      key: String(entry.key || ""),
+      variantId: String(item.variantId),
+      packages: quantity,
+      bottles: perItem * quantity,
+    });
   }
   return out;
 }
@@ -853,6 +860,8 @@ function buildRrmOrderLead({
   source = "",
   pageUrl = "",
   items = [],
+  prices = {},
+  payment = "online payment",
 }) {
   const subtotal = lines.reduce((sum, line) => sum + line.price * line.quantity, 0);
   // Product and quantity for RRM (v1.2.6, same as the theme's og-rrm-product for courier leads): RRM gives a lead
@@ -875,8 +884,8 @@ function buildRrmOrderLead({
         .join(" | "),
     ],
     ["ჯამი", lines.length ? gelText(subtotal) : ""],
-    // RRM reads the payment type from "payment": "online payment" (card) / "cash" (courier, set by the theme).
-    ["payment", "online payment"],
+    // RRM reads the payment type from "payment": "online payment" (paid card) / "cash" (everything unpaid).
+    ["payment", payment],
     ["წყარო", sourceText],
     ["ქალაქი", city],
     ["მისამართი", address1],
@@ -890,17 +899,42 @@ function buildRrmOrderLead({
     .filter(([, value]) => String(value || "").trim())
     .map(([key, value]) => ({ key, value: String(value).slice(0, 1000) }));
 
+  // Full order data at the top level (v1.2.8, same names as the theme's courier leads), asked by the RRM developer.
+  const r2 = (n) => Math.round(Number(n || 0) * 100) / 100;
+  const leadItems = bought.map((p) => {
+    const unitPrice = prices[p.variantId] == null ? null : r2(prices[p.variantId]);
+    return {
+      productKey: p.key,
+      productId: p.key,
+      variantId: p.variantId,
+      handle: p.handle,
+      name: p.name,
+      packages: p.packages,
+      bottles: p.bottles,
+      unitPrice,
+      lineTotal: unitPrice == null ? null : r2(unitPrice * p.packages),
+    };
+  });
+
   return {
     sourceId: Number(RRM_SOURCE_ID) || RRM_SOURCE_ID,
     // Always the same for one order: a repeated bank callback can never create a second lead.
     id: crypto.createHash("md5").update(`${STORE_DOMAIN}:order:${orderId}`).digest("hex"),
-    formName: bought[0]?.handle ? `organical-${bought[0].handle}` : "card-payment",
+    formName: bought[0]?.handle ? `organical-${bought[0].handle}` : payment === "cash" ? "cash-order" : "card-payment",
     createdAt: new Date().toISOString(),
     firstName: [firstName, lastName].filter(Boolean).join(" "),
     email: email || "",
     phone: phone || "",
     message: boughtText.slice(0, 1000),
     fields,
+    productKey: bought[0]?.key || "",
+    quantity: bought.reduce((sum, p) => sum + p.bottles, 0),
+    amount: r2(total),
+    subtotal: r2(subtotal),
+    deliveryFee: r2(shippingAmount),
+    city: city || "",
+    currency: "GEL",
+    items: leadItems,
   };
 }
 
@@ -909,7 +943,7 @@ const rrmSentOrders = new Set();
 // Never throws and is never waited for by the payment: a CRM that is down cannot delay or fail a paid order.
 async function sendRrmOrderLead(details) {
   const orderKey = String(details.orderId);
-  if (!RRM_SOURCE_ID || rrmSentOrders.has(orderKey)) return;
+  if (!RRM_SOURCE_ID || rrmSentOrders.has(orderKey)) return false;
   rrmSentOrders.add(orderKey);
   if (rrmSentOrders.size > 5000) rrmSentOrders.delete(rrmSentOrders.values().next().value);
 
@@ -938,8 +972,8 @@ async function sendRrmOrderLead(details) {
         const answer = (await response.text()).slice(0, 200);
 
         if (response.ok) {
-          console.log(`RRM LEAD SENT | ${details.orderName} | id=${lead.id} | answer=${answer}`);
-          return;
+          console.log(`RRM LEAD SENT | ${details.orderName} | ${details.payment || "online payment"} | id=${lead.id} | answer=${answer}`);
+          return true;
         }
 
         lastError = `HTTP ${response.status}: ${answer}`;
@@ -958,6 +992,7 @@ async function sendRrmOrderLead(details) {
   // Let a later callback for the same order try again.
   rrmSentOrders.delete(orderKey);
   console.error(`RRM LEAD FAILED (payment not affected) | ${details.orderName} | ${lastError}`);
+  return false;
 }
 
 // -----------------------------
@@ -988,6 +1023,13 @@ const RRM_PRODUCTS_FILE = process.env.RRM_PRODUCTS_FILE || path.join(APP_DIR, "r
 const RRM_UNPAID_AFTER_MS = Number(process.env.RRM_UNPAID_AFTER_MIN || 3) * 60 * 1000;
 // How often the server looks for such orders (0 = never; /test-rrm-unpaid runs one look by hand).
 const RRM_UNPAID_SWEEP_MS = Number(process.env.RRM_UNPAID_SWEEP_MIN ?? 1) * 60 * 1000;
+// Unpaid (cash) orders as RRM LEADS, not orders (v1.2.8, owner 2026-12-14: "create organic order must not be made"
+// for cash orders, RRM must see them as leads). Off by default: no Order:TakeOrganicOrder for a courier order, an
+// unpaid Shopify checkout order or an abandoned card order. Courier orders already reach RRM as a lead from the
+// storefront form (full product data, theme og-rrm-product); the other two get a lead from here (payment "cash",
+// tag RRM-LEAD). A paid card order still gets its invoice + payment confirmation + lead as before.
+// RRM_CASH_INVOICES=1 brings back the old behaviour (cash invoices).
+const RRM_CASH_INVOICES = /^(1|true|yes|on)$/i.test(String(process.env.RRM_CASH_INVOICES || "").trim());
 
 const ORDER_TAG_CARD = "BOG Direct Checkout";
 // Courier forms on product pages and landings ask for one name field; when it is one word the Shopify address
@@ -1013,7 +1055,7 @@ async function getOrderRest(orderId) {
   const fields = [
     "id", "name", "order_number", "created_at", "tags", "email", "phone", "shipping_address",
     "billing_address", "current_total_price", "total_price", "total_shipping_price_set",
-    "shipping_lines", "line_items", "financial_status", "source_name",
+    "shipping_lines", "line_items", "financial_status", "source_name", "note_attributes",
   ].join(",");
 
   const response = await fetch(
@@ -1176,11 +1218,63 @@ function confirmRrmPayment(orderId, knownOrder = null) {
   });
 }
 
+// An unpaid order -> one RRM lead with payment "cash" (v1.2.8, see RRM_CASH_INVOICES). Tag RRM-LEAD on the order,
+// so it is sent once, even after a restart. Never throws. Returns { status: "ok" | "already" | "off" | "failed" }.
+async function sendCashOrderLead(orderId, knownOrder = null) {
+  if (!RRM_SOURCE_ID) return { status: "off" };
+  let label = `order ${orderId}`;
+  try {
+    const order = await getOrderRest(orderId).catch((error) => {
+      if (!knownOrder) throw error;
+      return knownOrder;
+    });
+    label = order.name || label;
+    const tags = orderTagList(order);
+    if (tags.includes("RRM-LEAD") || tags.some((tag) => /^RRM-\d+$/.test(tag))) return { status: "already" };
+
+    const address = order.shipping_address || order.billing_address || {};
+    const lineItems = Array.isArray(order.line_items) ? order.line_items : [];
+    const attribute = (name) =>
+      String((order.note_attributes || []).find((a) => a && a.name === name)?.value || "");
+    const lastName = String(address.last_name || "").trim();
+    const sent = await sendRrmOrderLead({
+      orderId: order.id || orderId,
+      orderName: order.name || "",
+      firstName: String(address.first_name || "").trim(),
+      lastName: lastName === NO_LAST_NAME ? "" : lastName,
+      phone: String(order.phone || address.phone || "").replace(/\D/g, "").replace(/^995(?=5\d{8}$)/, ""),
+      email: /@orders\./i.test(String(order.email || "")) ? "" : String(order.email || ""),
+      city: String(address.city || ""),
+      address1: String(address.address1 || ""),
+      lines: lineItems.map((line) => ({
+        title: String(line.name || line.title || ""),
+        quantity: Number(line.quantity || 1),
+        price: Number(line.price || 0),
+      })),
+      shippingAmount: Number(order.total_shipping_price_set?.shop_money?.amount || 0),
+      total: Number(order.current_total_price ?? order.total_price ?? 0),
+      source: attribute("og_source"),
+      pageUrl: attribute("og_url"),
+      items: lineItems
+        .filter((line) => line.variant_id)
+        .map((line) => ({ variantId: String(line.variant_id), quantity: Number(line.quantity || 1) })),
+      prices: Object.fromEntries(lineItems.map((line) => [String(line.variant_id), Number(line.price || 0)])),
+      payment: "cash",
+    });
+    if (!sent) return { status: "failed" };
+    await addOrderTags(order.id || orderId, ["RRM-LEAD"]);
+    return { status: "ok" };
+  } catch (error) {
+    console.error(`RRM CASH LEAD FAILED | ${label} | ${error.message}`);
+    return { status: "failed" };
+  }
+}
+
 // Abandoned card orders -> RRM as cash orders (see RRM_UNPAID_AFTER_MS). Looks at card orders of the last 3 days
 // that are still unpaid, not cancelled and not yet in RRM (no RRM-* tag). Never throws. Returns the order names sent.
 let unpaidSweepRunning = false;
 async function sendAbandonedCardOrders(now = Date.now()) {
-  if (!RRM_ORDER_URL || unpaidSweepRunning) return [];
+  if ((RRM_CASH_INVOICES ? !RRM_ORDER_URL : !RRM_SOURCE_ID) || unpaidSweepRunning) return [];
   unpaidSweepRunning = true;
   const sent = [];
 
@@ -1202,6 +1296,12 @@ async function sendAbandonedCardOrders(now = Date.now()) {
       if (!(now - Date.parse(node.createdAt) >= RRM_UNPAID_AFTER_MS)) continue;
 
       const orderId = String(node.id).split("/").pop();
+      if (!RRM_CASH_INVOICES) {
+        const lead = await sendCashOrderLead(orderId);
+        console.log(`RRM UNPAID CARD ORDER -> cash lead | ${node.name} | ${lead.status}`);
+        sent.push(node.name);
+        continue;
+      }
       const result = await ensureRrmInvoice(orderId, PAYMENT_CASH);
       console.log(`RRM UNPAID CARD ORDER -> cash | ${node.name} | ${result.status}${result.invoice ? ` | invoice=${result.invoice}` : ""}`);
       sent.push(node.name);
@@ -2404,7 +2504,8 @@ app.post("/api/order/courier", async (req, res) => {
         `COURIER ORDER | ${order.name} | lines=${items.length} | ${shipping.zone} +${shipping.price} | total=${total} GEL`
       );
 
-      ensureRrmInvoice(created.id, PAYMENT_CASH, order);
+      // v1.2.8: no RRM order for a courier order; RRM gets it as a lead from the storefront form.
+      if (RRM_CASH_INVOICES) ensureRrmInvoice(created.id, PAYMENT_CASH, order);
       sendOrderSms(created.id, "received", order);
       sendCourierPurchase({
         order,
@@ -2532,7 +2633,8 @@ app.post("/api/shopify/orders-create", (req, res) => {
   console.log(`SHOPIFY CHECKOUT ORDER | ${order.name} | ${order.financial_status} | total=${order.current_total_price}`);
 
   if (paid) confirmRrmPayment(order.id, order);
-  else ensureRrmInvoice(order.id, PAYMENT_CASH, order);
+  else if (RRM_CASH_INVOICES) ensureRrmInvoice(order.id, PAYMENT_CASH, order);
+  else sendCashOrderLead(order.id, order);
   sendOrderSms(order.id, paid ? "paid" : "received", order);
 });
 
@@ -2576,7 +2678,7 @@ app.get("/payment-failed", (req, res) => {
 app.listen(PORT, HOST, () => {
   console.log(`Server running on ${HOST}:${PORT}`);
 
-  if (RRM_ORDER_URL && RRM_UNPAID_SWEEP_MS > 0) {
+  if ((RRM_CASH_INVOICES ? RRM_ORDER_URL : RRM_SOURCE_ID) && RRM_UNPAID_SWEEP_MS > 0) {
     const look = () => sendAbandonedCardOrders();
     setTimeout(look, 60 * 1000).unref();
     setInterval(look, RRM_UNPAID_SWEEP_MS).unref();

@@ -73,6 +73,19 @@ Off until `SMSOFFICE_API_KEY` is set (smsoffice.ge -> profile -> Integration; en
 
 `POST https://smsoffice.ge/api/v2/send/` (form: key, destination `995XXXXXXXXX`, sender, content, reference `ORG-<n>`). One SMS per order (order tag `SMS-SENT`); never delays or fails an order. Log lines: `SMS SENT | #1080 | received | 995555***56`, `SMS FAILED | … | code=20` (20 no balance, 75 STOP list, 80 wrong key, 120 API not enabled, 150 unknown sender).
 
+## Cash orders as RRM leads (v1.2.8)
+
+Owner, 2026-12-14: RRM must see unpaid (cash) orders as **leads**, not orders. By default (`RRM_CASH_INVOICES` empty):
+
+| Order | RRM gets |
+|---|---|
+| Courier (cash) order from a storefront form | lead from the storefront form only (theme `og-rrm-product`: product, variant, quantity, amount); the Shopify order is still made, no `Order:TakeOrganicOrder` |
+| Unpaid Shopify checkout order (webhook) | one lead from this server, payment `cash`, order tag `RRM-LEAD` |
+| Card order still unpaid after `RRM_UNPAID_AFTER_MIN` | one lead from this server, payment `cash`, tag `RRM-LEAD`; if the buyer pays later: card invoice + confirmation |
+| Paid card order | invoice + confirmation + lead `online payment` (unchanged) |
+
+Server leads (paid and cash) also carry at the top level: `productKey`, `quantity` (bottles), `amount`, `subtotal`, `deliveryFee`, `city`, `currency`, `items[]` (`productKey`, `productId`, `variantId`, `handle`, `name`, `packages`, `bottles`, `unitPrice`, `lineTotal`). `RRM_CASH_INVOICES=1` brings back cash invoices. Log lines: `RRM LEAD SENT | #1080 | cash | …`, `RRM UNPAID CARD ORDER -> cash lead | …`.
+
 ## RRM invoices (v1.2)
 
 Every order is also created as an **invoice** in RRM (contract from RRM, do not change it; code: `rrm-invoice.js`).
