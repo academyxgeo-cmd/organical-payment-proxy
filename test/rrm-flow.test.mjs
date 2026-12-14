@@ -37,6 +37,8 @@ process.env.RRM_INVOICE_RETRY_MS = "5";
 process.env.RRM_PRODUCTS_FILE = productsFile;
 process.env.RRM_UNPAID_SWEEP_MIN = "0"; // the tests run the look for abandoned card orders themselves
 process.env.TEST_ENDPOINTS_TOKEN = "test-token-0123456789";
+process.env.SMSOFFICE_API_KEY = "sms-key-for-tests";
+process.env.SMSOFFICE_URL = "https://sms.test/api/v2/send/";
 
 const BASE = `http://127.0.0.1:${process.env.PORT}`;
 const realFetch = globalThis.fetch;
@@ -45,7 +47,7 @@ const realFetch = globalThis.fetch;
 const PRICES = { 44207858778230: 58, 44208420847734: 69.99, 49078691725430: 147, 49519546400886: 67 };
 const db = {
   orders: new Map(), nextOrder: 8000000000001, bog: new Map(), nextBog: 1,
-  invoices: [], statuses: [], nextInvoice: 500, rrmMode: "ok", rrmCalls: 0, meta: [], sweepQueries: [],
+  invoices: [], statuses: [], nextInvoice: 500, rrmMode: "ok", rrmCalls: 0, meta: [], sweepQueries: [], sms: [], smsMode: "ok",
 };
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
@@ -195,6 +197,13 @@ globalThis.fetch = async (input, init = {}) => {
     if (!invoice) return new Response("error:not found", { status: 200 });
     invoice.paid = true;
     return new Response("#0#", { status: 200 });
+  }
+
+  if (url === "https://sms.test/api/v2/send/") {
+    assert.equal(init.method, "POST");
+    db.sms.push(Object.fromEntries(new URLSearchParams(init.body)));
+    if (db.smsMode === "nobalance") return json({ Success: false, Message: "no balance", Output: null, ErrorCode: 20 });
+    return json({ Success: true, Message: "", Output: null, ErrorCode: 0 });
   }
 
   if (url.startsWith("https://graph.facebook.com/")) {
@@ -548,6 +557,55 @@ await test("Shopify webhook: bad signature refused; our own and admin-made order
   await hook(orderRest(addCheckoutOrder({ source: "shopify_draft_order" })));
   await quiet();
   assert.equal(db.invoices.length, before);
+});
+
+// ---- SMS (v1.2.7) --------------------------------------------------------------
+await test("SMS: courier order -> one 'received' SMS to the buyer, tag SMS-SENT; repeated request sends nothing more", async () => {
+  const before = db.sms.length;
+  const body = { ...buyer, items: "44207858778230:1", city: "თბილისი", request_id: "sms-req-1" };
+  assert.equal((await postJson("/api/order/courier", body, store)).status, 200);
+  const order = lastOrder();
+  assert.ok(await settle(() => order.tags.includes("SMS-SENT")));
+  assert.equal(db.sms.length, before + 1);
+  const sms = db.sms.at(-1);
+  assert.equal(sms.key, "sms-key-for-tests");
+  assert.equal(sms.destination, "995555123456");
+  assert.equal(sms.sender, "ORGANICAL");
+  assert.equal(sms.reference, `ORG-${order.number}`);
+  assert.equal(sms.content, `Organical: შეკვეთა ${order.name} მიღებულია. ოპერატორი მალე დაგიკავშირდებათ.`);
+  await postJson("/api/order/courier", body, store);
+  await quiet();
+  assert.equal(db.sms.length, before + 1);
+});
+
+await test("SMS: card order -> nothing at checkout, one 'paid' SMS after the bank (callback repeated)", async () => {
+  const before = db.sms.length;
+  await form("/checkout", { ...buyer, v: "1", source: "cart", items: "44207858778230:1", city: "თბილისი", client_total: "65.00" });
+  const order = lastOrder();
+  await quiet();
+  assert.equal(db.sms.length, before);
+  const [bogId] = lastBog();
+  await Promise.all([callback(bogId), callback(bogId)]);
+  assert.ok(await settle(() => order.tags.includes("SMS-SENT")));
+  await callback(bogId);
+  await quiet();
+  assert.equal(db.sms.length, before + 1);
+  assert.equal(db.sms.at(-1).content, `Organical: გადახდა მიღებულია, შეკვეთა ${order.name}. მიწოდება 1-3 დღეში.`);
+});
+
+await test("SMS: service says no balance -> logged, no tag; the order and the RRM invoice still go through", async () => {
+  db.smsMode = "nobalance";
+  try {
+    const before = db.sms.length;
+    await postJson("/api/order/courier", { ...buyer, items: "44207858778230:1", city: "თბილისი", request_id: "sms-req-2" }, store);
+    const order = lastOrder();
+    assert.ok(await settle(() => order.tags.some((t) => /^RRM-\d+$/.test(t))));
+    assert.ok(await settle(() => db.sms.length === before + 1));
+    await quiet();
+    assert.ok(!order.tags.includes("SMS-SENT"));
+  } finally {
+    db.smsMode = "ok";
+  }
 });
 
 console.log(`\n${passed} passed${process.exitCode ? ", some FAILED" : ""}`);
