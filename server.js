@@ -817,12 +817,17 @@ function gelText(amount) {
   return `${(Math.round(Number(amount || 0) * 100) / 100).toFixed(2)} ₾`;
 }
 
-// Bought items [{ variantId, quantity }] -> [{ name, handle, key, bottles }] from rrm-products.json (the same table
-// the invoice uses; title "აშვაგანდა — 2 ფლაკონი · …" -> name "აშვაგანდა"). Unknown variants are left out.
+// Bought items [{ variantId, quantity }] -> [{ name, handle, key, bottles, variant }] from rrm-products.json (the same
+// table the invoice uses). name: the one product name used in RRM's inventory and on every site (rrm-products.json
+// "names", by handle, 2026-12-17: "რეპროველი", not "ReproWell"); otherwise the title before " — ". variant: the
+// package, the title after " — " ("1 ფლაკონი · 30 დღე"). Unknown variants are left out.
 function rrmBoughtProducts(items) {
   let variants = {};
+  let names = {};
   try {
-    variants = JSON.parse(fs.readFileSync(RRM_PRODUCTS_FILE, "utf8")).variants || {};
+    const table = JSON.parse(fs.readFileSync(RRM_PRODUCTS_FILE, "utf8"));
+    variants = table.variants || {};
+    names = table.names || {};
   } catch {
     return [];
   }
@@ -831,10 +836,12 @@ function rrmBoughtProducts(items) {
     const entry = variants[String(item.variantId)];
     if (!entry) continue;
     const quantity = Math.max(1, Math.floor(Number(item.quantity) || 1));
-    const name = String(entry.title || entry.handle || "").split(" — ")[0].trim();
+    const [titleName, ...rest] = String(entry.title || entry.handle || "").split(" — ");
+    const name = String(names[entry.handle] || titleName || "").trim();
     const perItem = Math.max(1, Math.floor(Number(entry.bottles ?? entry.units ?? 1)) || 1);
     out.push({
       name,
+      variant: rest.join(" — ").trim(),
       handle: String(entry.handle || ""),
       key: String(entry.key || ""),
       variantId: String(item.variantId),
@@ -871,6 +878,12 @@ function buildRrmOrderLead({
   const boughtText = bought.length
     ? bought.map((p) => `${p.name} — ${p.bottles} ფლაკონი`).join(" | ")
     : lines.map((line) => `${line.title} × ${line.quantity}`).join(" | ");
+  // One name per product, the same as RRM's inventory and the brand sites (2026-12-17); the package goes apart.
+  const boughtNames = [...new Set(bought.map((p) => p.name))].join(" | ");
+  const boughtPackages = bought
+    .filter((p) => p.variant)
+    .map((p) => `${p.name}: ${p.variant}${p.packages > 1 ? ` × ${p.packages}` : ""}`)
+    .join(" | ");
   const sourceText =
     source === "cart" ? "კალათა" : source === "buy_now" ? "პროდუქტის გვერდი" : "გადახდის გვერდი";
 
@@ -891,7 +904,8 @@ function buildRrmOrderLead({
     ["მისამართი", address1],
     ["მიწოდება", gelText(shippingAmount)],
     ["სულ მიწოდებით", gelText(total)],
-    ["product", boughtText],
+    ["product", boughtNames],
+    ["package", boughtPackages],
     ["quantity", bought.length ? String(bought.reduce((sum, p) => sum + p.bottles, 0)) : ""],
     ["productKey", bought[0]?.key || ""],
     ["page", pageUrl || STORE_URL],
@@ -909,6 +923,7 @@ function buildRrmOrderLead({
       variantId: p.variantId,
       handle: p.handle,
       name: p.name,
+      variant: p.variant,
       packages: p.packages,
       bottles: p.bottles,
       unitPrice,
@@ -928,6 +943,8 @@ function buildRrmOrderLead({
     message: boughtText.slice(0, 1000),
     fields,
     productKey: bought[0]?.key || "",
+    productName: bought[0]?.name || "",
+    package: bought[0]?.variant || "",
     quantity: bought.reduce((sum, p) => sum + p.bottles, 0),
     amount: r2(total),
     subtotal: r2(subtotal),

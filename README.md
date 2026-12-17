@@ -47,6 +47,8 @@ that is what Meta's "Event Match Quality" score measures.
 
 ## RRM / CRM leads (v1.1.3)
 
+> v1.2.10: RRM leads carry ONE product name per product, the same as RRM's inventory and the brand sites (`rrm-products.json` → `names`, e.g. "რეპროველი", not "ReproWell"); the package goes apart (field `package`, `items[].variant`, top-level `productName` / `package`).
+
 > v1.2.9: a paid card order no longer gets a lead (RRM invoice only); `RRM_PAID_LEADS=1` turns the card-order lead below back on. Unpaid orders: see "Cash orders as RRM leads".
 
 | Order | Who tells RRM | When |

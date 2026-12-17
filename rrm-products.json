@@ -2,8 +2,21 @@
   "_readme": [
     "Shopify variant id -> RRM productKey. RRM's productKey is the SHOPIFY PRODUCT ID (owner, 2026-12-02): one key per product; a 2/3/6-bottle package is sent as that key x the number of bottles (units), unit price = package price / bottles.",
     "A variant missing here is still sent: key = its Shopify product id, units = the number in its package name (\"3 ფლაკონი ...\" -> 3, otherwise 1). Lines here only make that explicit.",
-    "bottles, title, handle, shopify_price: for people only, the server ignores them."
+    "bottles, title, handle, shopify_price: for people only, the server ignores them.",
+    "names (by handle): the one product name sent to RRM leads, the same as RRM's inventory and the brand sites (2026-12-17)."
   ],
+  "names": {
+    "ashwagandha": "აშვაგანდა",
+    "garcinia-cambogia": "გარცინია",
+    "collagen": "კოლაგენი",
+    "maxheight": "მაქსჰაითი",
+    "neurovibe": "ნეიროვაიბი",
+    "nad-plus": "ნად +",
+    "reprowell": "რეპროველი",
+    "omega-3": "ომეგა-3",
+    "fadogia": "ფადოგია",
+    "fitwell": "ფითველი"
+  },
   "variants": {
     "44207855763574": {
       "key": "8322786885750",
