@@ -517,7 +517,7 @@ await test("paid card order goes to the CRM once, with the same fields as a cour
   assert.match(lead.id, /^[0-9a-f]{32}$/);
   // v1.2.6: one RRM form per product (first product of the order) and what was bought in the comment
   assert.equal(lead.formName, "organical-collagen");
-  assert.equal(lead.message, "კოლაგენი — 1 ფლაკონი | FitWell — 2 ფლაკონი");
+  assert.equal(lead.message, "კოლაგენი — 1 ფლაკონი | ფითველი — 2 ფლაკონი");
   assert.equal(lead.firstName, "ტესტი ტესტაძე");
   assert.equal(lead.phone, "+995555123456");
   assert.equal(lead.email, "");
@@ -532,7 +532,8 @@ await test("paid card order goes to the CRM once, with the same fields as a cour
   assert.equal(fields["მისამართი"], "ტესტის ქ. 1");
   assert.equal(fields["მიწოდება"], "9.00 ₾");
   assert.equal(fields["სულ მიწოდებით"], "201.00 ₾");
-  assert.equal(fields.product, "კოლაგენი — 1 ფლაკონი | FitWell — 2 ფლაკონი");
+  assert.equal(fields.product, "კოლაგენი | ფითველი");
+  assert.equal(fields.package, "კოლაგენი: 1 ფლაკონი · 30–45 დღე | ფითველი: 1 ფლაკონი · 20 დღე × 2");
   assert.equal(fields.quantity, "3");
   assert.equal(fields.productKey, "8322788294774");
   assert.equal(fields.page, "https://organical.ge/cart");

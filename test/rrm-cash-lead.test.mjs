@@ -329,7 +329,7 @@ await test("Shopify checkout webhook, unpaid: one RRM LEAD with payment cash and
   assert.equal(lead.deliveryFee, 9);
   assert.equal(lead.city, "ქუთაისი");
   assert.deepEqual(lead.items, [{
-    productKey: "omega-150", productId: "omega-150", variantId: "44208420847734", handle: "omega-3", name: "ომეგა-3",
+    productKey: "omega-150", productId: "omega-150", variantId: "44208420847734", handle: "omega-3", name: "ომეგა-3", variant: "1 ფლაკონი",
     packages: 1, bottles: 1, unitPrice: 69.99, lineTotal: 69.99,
   }]);
 });
