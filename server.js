@@ -923,7 +923,8 @@ function buildRrmOrderLead({
       variantId: p.variantId,
       handle: p.handle,
       name: p.name,
-      variant: p.variant,
+      // "package", not "variant": RRM glues a line's name and variant into one product name (2026-12-17)
+      package: p.variant,
       packages: p.packages,
       bottles: p.bottles,
       unitPrice,
